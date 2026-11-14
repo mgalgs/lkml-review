@@ -7,12 +7,12 @@
 # not resume that id exits 3 after recording; see docs/replay.md.
 set -euo pipefail
 
-usage() { echo 'Usage: lkml-replay.sh --export JSON --cut SEQ --seat NAME --personas-ref SHA --project DIR --model M --thinking T [--personas-overlay DIR] [--no-review-target] [--attachments-dir DIR] [--allow-missing-attachments] [--fork-sandbox DIR] [--fork-sandbox-ref SHA] [--work-dir DIR] [--timeout SECONDS] [--claude-credentials FILE] [--session-transcript FILE --session-id ID --session-cut ISO-8601-UTC --live-cli-version V] [--live-cli-version V] [--k8s --k8s-env FILE --seat-image REF] [--prepare-only]'; }
+usage() { echo 'Usage: lkml-replay.sh --export JSON --cut SEQ --seat NAME --personas-ref SHA --project DIR --model M --thinking T [--personas-overlay DIR] [--no-review-target] [--attachments-dir DIR] [--allow-missing-attachments] [--fork-sandbox DIR] [--fork-sandbox-ref SHA] [--work-dir DIR] [--timeout SECONDS] [--claude-credentials FILE] [--session-transcript FILE --session-id ID --session-cut ISO-8601-UTC --live-cli-version V] [--live-cli-version V] [--k8s --k8s-env FILE --seat-image REF [--allow-unmapped-k8s-model]] [--prepare-only]'; }
 die() { echo "Error: $*" >&2; exit 2; }
 repo=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 export_file='' cut='' seat='' ref='' project='' model='' thinking='' attachments_dir='' personas_overlay='' fork_sandbox='' work='' timeout=3600 allow_missing=0 no_review_target=0
 fork_sandbox_ref='' session_transcript='' session_id='' session_cut='' live_cli_version='' claude_credentials=''
-k8s=0 k8s_env='' seat_image='' prepare_only=0
+k8s=0 k8s_env='' seat_image='' prepare_only=0 window_override=0
 while (($#)); do
     case "$1" in
         --export|--cut|--seat|--personas-ref|--project|--model|--thinking|--attachments-dir|--personas-overlay|--fork-sandbox|--fork-sandbox-ref|--work-dir|--timeout|--session-transcript|--session-id|--session-cut|--live-cli-version|--claude-credentials|--k8s-env|--seat-image)
@@ -32,6 +32,7 @@ while (($#)); do
         --allow-missing-attachments) allow_missing=1; shift;;
         --no-review-target) no_review_target=1; shift;;
         --k8s) k8s=1; shift;;
+        --allow-unmapped-k8s-model) window_override=1; shift;;
         --prepare-only) prepare_only=1; shift;;
         -h|--help) usage; exit 0;;
         *) die "unknown option '$1'";;
@@ -50,9 +51,17 @@ if ((k8s)); then
     else
         [[ "$seat_image" =~ :sha-[0-9a-fA-F]+$ ]] || die '--seat-image must have a sha-<hex> tag or sha256 digest'
     fi
+    # Must match the aliases fork-sandbox's k8s entrypoint gives the long
+    # context window; any other model string runs at the short one.
+    if [[ ! "$model" =~ ^(opus|sonnet|fable)$ ]]; then
+        ((window_override)) || die "--k8s runs '$model' at a shorter context window than the live seat's bare alias; pass opus, sonnet or fable, or --allow-unmapped-k8s-model if that window is intended"
+        echo "Warning: '$model' runs at a shorter context window than a live seat on the bare alias; do not score this replay against the live wake" >&2
+    else
+        window_override=0
+    fi
     k8s_env=$(readlink -f "$k8s_env")
-elif [[ -n "$k8s_env$seat_image" ]]; then
-    die '--k8s-env and --seat-image require --k8s'
+elif [[ -n "$k8s_env$seat_image" ]] || ((window_override)); then
+    die '--k8s-env, --seat-image and --allow-unmapped-k8s-model require --k8s'
 fi
 export_file=$(readlink -f "$export_file")
 project=$(readlink -f "$project")
@@ -304,7 +313,7 @@ record() {
     REPLAY_THINKING=$thinking REPLAY_FORK_REF=$fork_ref REPLAY_OVERLAY=$personas_overlay \
     REPLAY_LAUNCHER=$FORK_SANDBOX_POSTMASTER_LAUNCHER REPLAY_LIVE_CLI=$live_cli_version \
     REPLAY_CREDENTIALS=$claude_credentials REPLAY_FAITHFUL=$faithful REPLAY_DROP=$drop_metadata \
-    REPLAY_K8S_ENV=$k8s_env REPLAY_IMAGE=$seat_image REPLAY_PREPARED=$prepare_only \
+    REPLAY_K8S_ENV=$k8s_env REPLAY_IMAGE=$seat_image REPLAY_PREPARED=$prepare_only REPLAY_WINDOW_OVERRIDE=$window_override \
     REPLAY_STOPPED="$(printf '%s\n' "${stopped_runs[@]}")" \
     REPLAY_STOP_FAILURES="$(printf '%s\n' "${stop_failures[@]}")" \
     REPLAY_OVERLAY_FILES="$(printf '%s\n' "${overlay_files[@]}")" python3 - "$work" <<'PY'
@@ -323,6 +332,7 @@ data.update({'export':os.environ['REPLAY_EXPORT'],'seat':os.environ['REPLAY_SEAT
  'k8s_env':os.environ['REPLAY_K8S_ENV'] or None,
  'seat_image':os.environ['REPLAY_IMAGE'] or None,
  'prepared':os.environ['REPLAY_PREPARED']=='1',
+ 'model_window_override':os.environ['REPLAY_WINDOW_OVERRIDE']=='1',
  'stopped_runs':[x for x in os.environ['REPLAY_STOPPED'].splitlines() if x],
  'stop_failures':[x for x in os.environ['REPLAY_STOP_FAILURES'].splitlines() if x],
  'overlaid_files':[x for x in os.environ['REPLAY_OVERLAY_FILES'].splitlines() if x] if os.environ['REPLAY_OVERLAY'] else [],
@@ -507,6 +517,11 @@ while (( SECONDS < deadline )); do
                 faithful=false
                 echo 'Error: replay CLI version differs from the live wake; do not score this run' >&2
                 exit 5
+            fi
+            if ((window_override)); then
+                faithful=false
+                echo 'Error: replay ran at a different context window from the live wake; do not score this run' >&2
+                exit 6
             fi
             faithful=true
         fi

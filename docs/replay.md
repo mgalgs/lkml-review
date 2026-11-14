@@ -40,6 +40,14 @@ grant, skills or extra mounts. `replay.json` records the env file path and
 image ref, never their contents. Use `--prepare-only` to inspect the files
 before launching a paid run.
 
+The pod entrypoint gives the long context window only to the bare aliases
+`opus`, `sonnet` and `fable`; a full model id runs at the short window
+while a live seat configured with the alias runs at the long one. So
+`--k8s` refuses any other `--model` unless `--allow-unmapped-k8s-model`
+says the short window is intended; the run then warns on stderr.
+`replay.json` records `model_window_override: true` only when such a model
+ran.
+
 Kubernetes Job and Secret names include the thread id's first eight hex
 digits. A k8s replay assigns a fresh thread id with a different prefix and
 keys the seeded session by that id, so a replay cannot collide with the live
@@ -141,7 +149,9 @@ path and SHA-256, the cut, entries kept and dropped, the session id, the id
 the wake reported (`init_session_id`) and `cli_version`, from the init event
 or else the launcher's `claude --version`. A different version on a resumed
 run records both, records `faithful: false` and exits 5; a fresh run given
-`--live-cli-version` only warns. Transcript text is
+`--live-cli-version` only warns. A resumed run under
+`--allow-unmapped-k8s-model` ran at a different window from the live wake:
+it records `faithful: false` and exits 6. Transcript text is
 never recorded: a live transcript can hold anything the seat read, including
 credentials.
 

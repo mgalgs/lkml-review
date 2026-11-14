@@ -150,6 +150,10 @@ label='k8s needs env'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --k
 label='k8s needs image'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --k8s --k8s-env "$tmp/k8s.env"
 label='k8s refuses latest'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --k8s --k8s-env "$tmp/k8s.env" --seat-image registry.example/seat:latest
 label='k8s refuses untagged'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --k8s --k8s-env "$tmp/k8s.env" --seat-image registry.example/seat
+label='k8s refuses a full model id'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --model claude-opus-5-5 --k8s --k8s-env "$tmp/k8s.env" --seat-image registry.example/seat:sha-ab12
+label='full model id refusal names the override'; check grep -q -- '--allow-unmapped-k8s-model' "$tmp/refuse.out"
+label='window override without k8s refused'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --allow-unmapped-k8s-model
+label='window override refusal names k8s'; check grep -q -- 'require --k8s' "$tmp/refuse.out"
 label='missing attachment refused with exit 2 and name'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --work-dir "$tmp/missing"
 label='missing attachment named'; check grep -q missing.patch "$tmp/refuse.out"
 python3 - "$tmp/thread.json" <<'PY'
@@ -265,6 +269,7 @@ PY
 import json,pathlib,sys
 root=pathlib.Path(sys.argv[1]); d=json.loads((root/'replay.json').read_text())
 assert d['prepared'] is True and d['k8s_env']==sys.argv[2] and d['seat_image']=='registry.example/seat:sha-ab12'
+assert d['model_window_override'] is False
 assert d['claude_credentials']==str(root.parent/'k8s-credential.json')
 assert (root/'config/claude.env').read_text()==f"CLAUDE_CREDENTIALS={d['claude_credentials']}\n"
 assert d['thread'][:8]!=d['source_thread'][:8]
@@ -289,6 +294,36 @@ import json,sys
 d=json.load(open(sys.argv[1])); assert d['faithful'] is True and d['resumed'] is True
 assert d['seat_image'].endswith('a'*64) and d['prepared'] is False
 PY
+    FORK_SANDBOX_POSTMASTER_K8S_WAKE_SCRIPT="$tmp/k8s-wake" FORK_SANDBOX_POSTMASTER_K8S_DETACH=inline \
+        "$script" "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" "${resume_args[@]}" \
+        --model claude-opus-5-5 --allow-unmapped-k8s-model \
+        --k8s --k8s-env "$tmp/k8s.env" --seat-image registry.example/seat:sha-ab12 \
+        --work-dir "$tmp/k8s-window" > /dev/null 2> "$tmp/k8s-window.err"
+    rc=$?
+    label='k8s window override exits 6'; check test "$rc" -eq 6
+    label='k8s window override is unfaithful'; check python3 - "$tmp/k8s-window/replay.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1])); assert d['exit_status']==6 and d['faithful'] is False
+assert d['model']=='claude-opus-5-5' and d['model_window_override'] is True and d['resumed'] is True
+PY
+    label='k8s window override says why'; check grep -q 'context window' "$tmp/k8s-window.err"
+    "$script" "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" \
+        --model claude-opus-5-5 --allow-unmapped-k8s-model \
+        --k8s --k8s-env "$tmp/k8s.env" --seat-image registry.example/seat:sha-ab12 \
+        --work-dir "$tmp/k8s-window-fresh" --prepare-only > /dev/null 2> "$tmp/k8s-window-fresh.err"
+    rc=$?
+    label='fresh k8s window override prepares'; check test "$rc" -eq 0
+    label='fresh k8s window override warns'; check grep -q '^Warning: .*context window' "$tmp/k8s-window-fresh.err"
+    "$script" "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" --allow-unmapped-k8s-model \
+        --k8s --k8s-env "$tmp/k8s.env" --seat-image registry.example/seat:sha-ab12 \
+        --work-dir "$tmp/k8s-window-alias" --prepare-only > /dev/null 2> "$tmp/k8s-window-alias.err"
+    rc=$?
+    label='window override on an alias prepares'; check test "$rc" -eq 0
+    label='window override on an alias records no override'; check python3 - "$tmp/k8s-window-alias/replay.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1])); assert d['model']=='opus' and d['model_window_override'] is False
+PY
+    label='window override on an alias does not warn'; if grep -q '^Warning: .*context window' "$tmp/k8s-window-alias.err"; then no "$label"; else ok "$label"; fi
     label='k8s run announces its rekeyed thread'; check python3 - "$tmp/k8s-run/replay.json" "$tmp/k8s-run.err" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
