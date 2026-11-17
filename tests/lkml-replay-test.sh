@@ -417,6 +417,29 @@ assert d['exit_status']==3 and d['resumed'] is False and d['init_session_id']=='
 assert d['reply_path']
 PY
     label='other session id named on stderr'; check grep -q 'did not resume session' "$tmp/resume-other.err"
+    prev=$(printf 'ab%.0s' {1..20})
+    label='previous target without a session refused'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" --session-previous-target "$prev" --work-dir "$tmp/prev-alone"
+    label='short previous target refused'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" "${resume_args[@]}" --session-previous-target abab --work-dir "$tmp/prev-short"
+    "$script" "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" "${resume_args[@]}" --session-previous-target "$prev" --work-dir "$tmp/prev-prepared" --prepare-only > /dev/null 2>&1
+    label='previous target recorded where the postmaster reads it'; check python3 - "$tmp/prev-prepared" "$prev" <<'PY'
+import json,pathlib,sys
+root=pathlib.Path(sys.argv[1]); tid=json.loads((root/'seed.json').read_text())['thread']
+assert (root/'mail'/'.postmaster'/'sessions'/tid/'.targets'/'core').read_text()==sys.argv[2]+'\n'
+assert json.loads((root/'session-seed.json').read_text())['session_previous_target']==sys.argv[2]
+PY
+    "$script" "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" "${resume_args[@]}" --session-previous-target "$prev" --work-dir "$tmp/prev-run" > /dev/null 2> "$tmp/prev-run.err"
+    rc=$?
+    if grep -q '^pm_stage_previous_transcript()' "$fs/scripts/fork-sandbox-postmaster.sh"; then
+        label='moved target starts fresh and succeeds'; check test "$rc" -eq 0
+        label='moved target does not ask to resume'; if grep -q -- '--resume-session' <(tail -1 "$STUB_ARGS_LOG"); then no "$label"; else ok "$label"; fi
+        label='moved target stages the previous transcript'; check python3 - "$tmp/prev-run/replay.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1])); assert d['exit_status']==0 and d['faithful'] is True and d['resumed'] is False
+PY
+    else
+        label='moved target on a resuming postmaster exits 3'; check test "$rc" -eq 3
+        label='moved target resume named on stderr'; check grep -q 'although its review target moved' "$tmp/prev-run.err"
+    fi
     label='out-of-order transcript refused'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" --session-transcript "$tmp/live/disorder.jsonl" --session-id "$sid" --session-cut 2026-01-01T00:00:05Z --live-cli-version 9.9.9 --work-dir "$tmp/disorder"
     label='out-of-order refusal says why'; check grep -q 'stamped before the cut but follows' "$tmp/refuse.out"
     "$script" "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" --session-transcript "$tmp/live/jitter.jsonl" --session-id "$sid" --session-cut 2026-01-01T00:00:05Z --live-cli-version 9.9.9 --work-dir "$tmp/jitter" > /dev/null 2> "$tmp/jitter.err"

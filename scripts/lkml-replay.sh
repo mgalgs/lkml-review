@@ -5,17 +5,23 @@
 # the wake resumes the live seat's conversation as it stood at the cut,
 # seeded where the postmaster's own resume path finds it. A wake that does
 # not resume that id exits 3 after recording; see docs/replay.md.
+# Adding --session-previous-target SHA records that session as the seat's
+# review of SHA, so a postmaster that starts follow seats fresh on a new
+# review target must NOT resume it and must stage it at
+# /thread/previous-transcript.jsonl; a wake that resumes exits 3, one that
+# stages nothing exits 7.
 set -euo pipefail
 
-usage() { echo 'Usage: lkml-replay.sh --export JSON --cut SEQ --seat NAME --personas-ref SHA --project DIR --model M --thinking T [--personas-overlay DIR] [--no-review-target] [--attachments-dir DIR] [--allow-missing-attachments] [--fork-sandbox DIR] [--fork-sandbox-ref SHA] [--work-dir DIR] [--timeout SECONDS] [--claude-credentials FILE] [--session-transcript FILE --session-id ID --session-cut ISO-8601-UTC --live-cli-version V] [--live-cli-version V] [--k8s --k8s-env FILE --seat-image REF [--allow-unmapped-k8s-model]] [--prepare-only]'; }
+usage() { echo 'Usage: lkml-replay.sh --export JSON --cut SEQ --seat NAME --personas-ref SHA --project DIR --model M --thinking T [--personas-overlay DIR] [--no-review-target] [--attachments-dir DIR] [--allow-missing-attachments] [--fork-sandbox DIR] [--fork-sandbox-ref SHA] [--work-dir DIR] [--timeout SECONDS] [--claude-credentials FILE] [--session-transcript FILE --session-id ID --session-cut ISO-8601-UTC --live-cli-version V [--session-previous-target SHA]] [--live-cli-version V] [--k8s --k8s-env FILE --seat-image REF [--allow-unmapped-k8s-model]] [--prepare-only]'; }
 die() { echo "Error: $*" >&2; exit 2; }
 repo=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 export_file='' cut='' seat='' ref='' project='' model='' thinking='' attachments_dir='' personas_overlay='' fork_sandbox='' work='' timeout=3600 allow_missing=0 no_review_target=0
 fork_sandbox_ref='' session_transcript='' session_id='' session_cut='' live_cli_version='' claude_credentials=''
+fresh_from=''
 k8s=0 k8s_env='' seat_image='' prepare_only=0 window_override=0
 while (($#)); do
     case "$1" in
-        --export|--cut|--seat|--personas-ref|--project|--model|--thinking|--attachments-dir|--personas-overlay|--fork-sandbox|--fork-sandbox-ref|--work-dir|--timeout|--session-transcript|--session-id|--session-cut|--live-cli-version|--claude-credentials|--k8s-env|--seat-image)
+        --export|--cut|--seat|--personas-ref|--project|--model|--thinking|--attachments-dir|--personas-overlay|--fork-sandbox|--fork-sandbox-ref|--work-dir|--timeout|--session-transcript|--session-id|--session-cut|--session-previous-target|--live-cli-version|--claude-credentials|--k8s-env|--seat-image)
             (($# >= 2)) || die "$1 requires a value"
             case "$1" in
                 --export) export_file=$2;; --cut) cut=$2;; --seat) seat=$2;; --personas-ref) ref=$2;; --project) project=$2;;
@@ -25,6 +31,7 @@ while (($#)); do
                 --work-dir) work=$2;; --timeout) timeout=$2;;
                 --session-transcript) session_transcript=$2;; --session-id) session_id=$2;;
                 --session-cut) session_cut=$2;; --live-cli-version) live_cli_version=$2;;
+                --session-previous-target) fresh_from=$2;;
                 --claude-credentials) claude_credentials=$2;;
                 --k8s-env) k8s_env=$2;; --seat-image) seat_image=$2;;
             esac
@@ -77,6 +84,10 @@ if [[ -n "$session_transcript" || -n "$session_id" || -n "$session_cut" ]]; then
         || die '--session-cut must be an ISO-8601 UTC time'
     session_transcript=$(readlink -f "$session_transcript")
     resume=1
+fi
+if [[ -n "$fresh_from" ]]; then
+    ((resume)) || die '--session-previous-target requires --session-transcript, --session-id and --session-cut'
+    [[ "$fresh_from" =~ ^[0-9a-f]{40}$ ]] || die '--session-previous-target must be a full 40-hex commit'
 fi
 [[ -z "$attachments_dir" ]] || attachments_dir=$(readlink -f "$attachments_dir")
 if [[ -n "$claude_credentials" ]]; then
@@ -198,6 +209,7 @@ meta={'thread':tid,'source_thread':source_tid,'cut':cut,'cut_message_id':trigger
 (root/'seed.json').write_text(json.dumps(meta))
 print(f'Replay thread: {tid} (source {source_tid})',file=sys.stderr)
 PY
+replay_tid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["thread"])' "$work/seed.json")
 python3 - "$work" "$seat" "$model" "$thinking" "$k8s" <<'PY'
 import json, pathlib, sys
 root=pathlib.Path(sys.argv[1]); seat,model,thinking,k8s=sys.argv[2:]
@@ -225,9 +237,9 @@ if ((resume)); then
     # in state/<thread>/<seat>/, which the wake binds at ~/.claude/projects.
     # The local wake runs claude in its persistent clone, bound at its own
     # path, so the transcript goes under that directory's project key.
-    python3 - "$work" "$seat" "$session_transcript" "$session_id" "$session_cut" "$k8s" <<'PY' || die 'could not seed session'
+    python3 - "$work" "$seat" "$session_transcript" "$session_id" "$session_cut" "$k8s" "$fresh_from" <<'PY' || die 'could not seed session'
 import datetime, hashlib, json, pathlib, re, shutil, sys
-root, seat, source, sid, cut_text, k8s = sys.argv[1:]
+root, seat, source, sid, cut_text, k8s, fresh_from = sys.argv[1:]
 root = pathlib.Path(root); source = pathlib.Path(source)
 
 def when(text):
@@ -295,13 +307,17 @@ if sibling.is_dir():
 sessions = root / 'mail' / '.postmaster' / 'sessions' / tid
 sessions.mkdir(parents=True)
 (sessions / seat).write_text(sid + '\n')
+# The postmaster's record of which review target the session last reviewed.
+if fresh_from:
+    (sessions / '.targets').mkdir()
+    (sessions / '.targets' / seat).write_text(fresh_from + '\n')
 sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 (root / 'session-seed.json').write_text(json.dumps({
     'session_transcript': str(source), 'session_transcript_sha256': sha(source),
     'seeded_transcript': str(seeded), 'seeded_transcript_sha256': sha(seeded),
     'session_cut': cut_text, 'session_entries_kept': kept, 'session_entries_dropped': dropped,
     'session_subagent_transcripts': sibling_jsonl, 'session_other_files': sibling_other,
-    'session_id': sid}))
+    'session_id': sid, 'session_previous_target': fresh_from or None}))
 PY
 fi
 start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -497,6 +513,19 @@ while (( SECONDS < deadline )); do
         resumed=$(check_session) || die 'could not read the wake events'
         status=0
         echo "$reply"
+        if [[ -n "$fresh_from" ]]; then
+            faithful=false
+            if [[ "$resumed" == 1 ]]; then
+                echo "Error: the wake resumed session $session_id although its review target moved from $fresh_from" >&2
+                exit 3
+            fi
+            if ! grep -q "^pm previous-transcript thread=${replay_tid:0:8} agent=$seat staged=yes\$" "$work/postmaster.log"; then
+                echo 'Error: the fresh wake staged no previous transcript; see postmaster.log' >&2
+                exit 7
+            fi
+            faithful=true
+            exit 0
+        fi
         if ((resume)) && [[ "$resumed" != 1 ]]; then
             echo "Error: the wake did not resume session $session_id; it started fresh" >&2
             exit 3

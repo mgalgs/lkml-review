@@ -155,6 +155,14 @@ it records `faithful: false` and exits 6. Transcript text is
 never recorded: a live transcript can hold anything the seat read, including
 credentials.
 
+`--session-previous-target SHA` replays a postmaster that starts a follow
+seat fresh when its review target moves. The seeded session is recorded as
+the seat's review of SHA, so the wake must not resume it and must stage it
+at `/thread/previous-transcript.jsonl`. A wake that resumes exits 3; one
+whose postmaster logged no `previous-transcript ... staged=yes` event exits
+7. Otherwise the run records `faithful: true`; the resume checks above do
+not apply.
+
 A host resume can change the conversation prefix because its working path,
 OS and injected project context differ from the live pod. Claude may then
 drop earlier thinking blocks with `prefix_mismatch`; use a k8s wake in the
