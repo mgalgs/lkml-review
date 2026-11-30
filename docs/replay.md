@@ -187,8 +187,18 @@ header gets no file. The postmaster's fleet test reads the replay's one-seat
 registry, which would call every other seat a non-fleet sender, so a shim
 answers for it: a sender is a fleet sender when the replayed ref (plus overlay)
 has a persona file of that name. `replay.json` records `upstream_head_seeded`:
-`{headers_seen, ignored, state}`, `state` being the seeded branch, sha and
-message id, or `null` when nothing was seeded.
+`{headers_seen, ignored, state, review_target, consumed_by_wake}`, `state`
+being the seeded branch, sha and message id, or `null` when nothing was
+seeded.
+
+The seed is recorded, not used. The replay registers its seat as
+review-target `follow`, and the postmaster reads the upstream-head file only
+for a `sets` seat (the `upstream` extra ref handed to the author seat, and the
+version harvest) or to re-freeze an orphaned target, which cannot happen when
+the review sha is in the project. So a replayed author seat does NOT get the
+`upstream` ref it had live; `replay.json` says so with `review_target:
+"follow"` and `consumed_by_wake: false`. Do not read a non-null `state` as
+evidence that the wake saw it.
 
 ## Differences from a live wake
 
@@ -197,6 +207,7 @@ message id, or `null` when nothing was seeded.
 - Live persona and prompt text depend on what was deployed when the wake spawned; pass the ref and overlay live at that time.
 - A model alias such as `opus` resolves through the CLI version in the live image; pass a full model ID when known.
 - Postmaster refreezes that move a target after a force push without a header cannot be reproduced.
+- The seat is always replayed as review-target `follow`: a `sets` (author) seat gets no `upstream` extra ref and freezes no new version (see Upstream-head state).
 - A replay whose seat stays silent ends there; a live seat set to `on-silence: retry` is woken again.
 - A live claude or codex seat resumes its own conversation from its earlier wakes on the thread. Without the session options a replay starts the seat fresh, so read that result as what a fresh seat does at the cut.
 

@@ -530,7 +530,13 @@ seeded = None
 if state.is_file():
     seeded = dict(l.split('=', 1) for l in state.read_text().splitlines() if '=' in l)
     seeded.pop('SET_AT', None)
-info = {'headers_seen': seen, 'ignored': sum(1 for l in log if l.startswith('pm upstream-head-ignored')), 'state': seeded}
+# The replay registers its seat as review-target `follow`, and the staged
+# postmaster reads this file only for a `sets` seat (the --extra-ref upstream
+# hand-off and the version harvest) or to re-freeze an orphaned target, which
+# never happens when the review sha is in the project. So the wake does not
+# consume the seed; say so, rather than let `state` read as fidelity.
+info = {'headers_seen': seen, 'ignored': sum(1 for l in log if l.startswith('pm upstream-head-ignored')), 'state': seeded,
+        'review_target': 'follow', 'consumed_by_wake': False}
 (root / 'upstream-head-seed.json').write_text(json.dumps(info))
 PY
 if ((prepare_only)); then

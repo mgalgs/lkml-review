@@ -741,6 +741,11 @@ import json,sys
 d=json.load(open(sys.argv[1]))['upstream_head_seeded']
 assert d['state']['SHA']==sys.argv[2] and d['state']['BRANCH']=='main' and d['headers_seen']==1
 PY
+    label='upstream-head: replay.json says a follow seat does not consume the seed'; check python3 - "$tmp/uh-accepted/replay.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))['upstream_head_seeded']
+assert d['review_target']=='follow' and d['consumed_by_wake'] is False, d
+PY
     mkuh fleet "1:author:main $uh_a"
     label='upstream-head: a fleet sender seeds nothing'; check uh_run fleet
     label='upstream-head: no file for a fleet sender'; check test ! -e "$(uh_file fleet)"
