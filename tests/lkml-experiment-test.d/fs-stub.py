@@ -34,13 +34,38 @@ print("starting")
 print(f"  run dir:  {run_dir}")
 nofile = os.path.exists(os.path.join(ctl, "judge-nofile-always")) or (
     os.path.exists(os.path.join(ctl, "judge-nofile-first")) and not re.search(r"-r\d+$", branch))
-if nofile:
+
+
+def finish():
+    """What the judge run itself leaves behind: score files, then exit-code."""
+    if not nofile:
+        body = open(os.path.join(ev, "review.md")).read()
+        outcome = re.search(r"^outcome: (\S+)", body, re.M).group(1)
+        blocking = [b for b in re.search(r"^blocking: (.*)$", body, re.M).group(1).split(",") if b]
+        ids = re.findall(r"^## (\S+)", open(os.path.join(ev, "defects.md")).read(), re.M)
+        score = {"defects": {i: {"score": outcome, "quote": "q", "raised_as": "blocking"} for i in ids},
+                 "verdict": "Changes-Requested", "other_blocking": [{"point": "p", "call": c} for c in blocking]}
+        json.dump(score, open(os.path.join(run_dir, "outbox", "score.json"), "w"))
+        open(os.path.join(run_dir, "outbox", "score.md"), "w").write("score\n")
+    open(os.path.join(run_dir, "exit-code"), "w").write("0\n")
+
+
+# judge-detach.json (seconds): like the real launcher, the run is detached and
+# outlives this watcher; the watcher waits for its exit-code.
+detach = os.path.join(ctl, "judge-detach.json")
+if os.path.exists(detach):
+    delay = json.load(open(detach))
+    sys.stdout.flush()
+    if os.fork() == 0:
+        os.setsid()
+        # A detached run does not hold the watcher's stdout open.
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        time.sleep(delay)
+        finish()
+        os._exit(0)
+    while not os.path.exists(os.path.join(run_dir, "exit-code")):
+        time.sleep(0.05)
     sys.exit(0)
-body = open(os.path.join(ev, "review.md")).read()
-outcome = re.search(r"^outcome: (\S+)", body, re.M).group(1)
-blocking = [b for b in re.search(r"^blocking: (.*)$", body, re.M).group(1).split(",") if b]
-ids = re.findall(r"^## (\S+)", open(os.path.join(ev, "defects.md")).read(), re.M)
-score = {"defects": {i: {"score": outcome, "quote": "q", "raised_as": "blocking"} for i in ids},
-         "verdict": "Changes-Requested", "other_blocking": [{"point": "p", "call": c} for c in blocking]}
-json.dump(score, open(os.path.join(run_dir, "outbox", "score.json"), "w"))
-open(os.path.join(run_dir, "outbox", "score.md"), "w").write("score\n")
+finish()

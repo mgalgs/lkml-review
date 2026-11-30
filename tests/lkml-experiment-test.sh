@@ -330,6 +330,46 @@ label='I: a judge that never writes a score is retried twice, then failed'; chec
 label='I: failed judges make the verdict INCONCLUSIVE'; check test "$(verdict exp-eight)" = INCONCLUSIVE
 label='I: status counts failed judges'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q 'judges 0 done 0 running 4 failed'"
 
+# ---- scenario K: an operator stop spends no replay retry ---------------
+world k
+mkspec "$R/queue/k.yaml" exp-ten host 2
+sed -i '/^seed:/a replay_retries: 0' "$R/queue/k.yaml"
+setoutcomes '["missed","missed"]' '["caught","caught"]'
+printf '2\n' > "$CTL/replay-sleep.json"
+python3 -I "$exp_py" --root "$R" run > "$R/run1.out" 2>&1 &
+pid=$!
+for _ in $(seq 1 200); do [[ $(count "$CTL/replay.log") -ge 4 ]] && break; sleep 0.05; done
+kill -TERM "$pid"; wait "$pid"; rc=$?
+label='K: a stopped runner exits non-zero'; check test "$rc" -ne 0
+label='K: replays in flight at the stop are pending, not failed (retries 0)'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q ' 0 failed [1-9][0-9]* pending of 8'"
+label='K: the stop recorded no failure reason'; check bash -c "! grep -rq reasons '$R/exp-ten/state/replay'"
+rm -f "$CTL/replay-sleep.json"
+runit run > "$R/run2.out" 2>&1; rc=$?
+label='K: the restart finishes every replay'; check bash -c "[[ $rc -eq 0 ]] && python3 -I '$exp_py' --root '$R' status | grep -q 'replays 8 done 0 running 0 failed'"
+
+# ---- scenario L: a stopped judge is harvested, not launched again ------
+world l
+mkspec "$R/queue/l.yaml" exp-eleven host 1
+sed -i '/^seed:/a judge_retries: 0' "$R/queue/l.yaml"
+setoutcomes '["missed"]' '["caught"]'
+printf '3\n' > "$CTL/judge-detach.json"
+python3 -I "$exp_py" --root "$R" run > "$R/run1.out" 2>&1 &
+pid=$!
+for _ in $(seq 1 200); do [[ $(count "$CTL/judge.log") -ge 4 ]] && break; sleep 0.05; done
+kill -TERM "$pid"; wait "$pid"
+label='L: judges in flight at the stop are pending with their run recorded'; check python3 -I - "$R/exp-eleven/state/judge" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+sts = [json.load(open(os.path.join(d, f))) for f in os.listdir(d)]
+assert len(sts) == 4, sts
+for st in sts:
+    assert st['status'] == 'pending' and not st.get('reasons') and st['inflight']['run_dir'], st
+PY
+runit run > "$R/run2.out" 2>&1; rc=$?
+label='L: the restart exits 0 with every judge done'; check bash -c "[[ $rc -eq 0 ]] && python3 -I '$exp_py' --root '$R' status | grep -q 'judges 4 done 0 running 0 failed'"
+label='L: no judge was launched a second time'; check test "$(count "$CTL/judge.log")" -eq 4
+label='L: the restart says it harvested the runs in flight'; check test "$(grep -c 'resumed: harvesting' "$R/run2.out")" -eq 4
+
 # ---- scenario J: a root outside the scratch root ------------------------
 # fork-sandbox run (and fs-stub) takes judge evidence and handoffs only from
 # under the scratch root; the runner stages them under the work root, so the

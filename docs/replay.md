@@ -276,7 +276,13 @@ is settled, writes each `results.md`, runs the on-settle command once per
 experiment, and exits 0. It is not a daemon; detach it yourself. A second
 `run` on the same root refuses (exit 3, a file lock). To resume after a crash,
 a kill or a lost pod, run it again: units with a valid result are never
-re-run, units that were in flight go again. A unit that exhausted its
+re-run, units that were in flight go again. Stopping the runner (SIGTERM or
+SIGINT) stops its children and returns every unit cut short to pending
+without spending a retry. A judge is different: stopping `fork-sandbox run
+--wait` stops only the watcher, and the run itself goes on. The runner
+records each judge's run dir as soon as the launcher prints it, and on
+restart it waits for that run's `exit-code` and harvests its outbox. It does
+not launch a second, paid judge for the same key. A unit that exhausted its
 retries is `failed` and stays so; to retry it, delete its file under
 `<name>/state/replay/` (and its experiment's `settled.json`).
 

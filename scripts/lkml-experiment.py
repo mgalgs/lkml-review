@@ -922,47 +922,95 @@ def prepare_evidence(exp, cfg, key, case):
     return ev
 
 
-def run_judge(exp, cfg, key, attempt, handoff, stop):
+def harvest_judge(exp, key, case, run_dir):
+    """Copy a finished judge run's score out of its outbox; None or why not."""
+    score_path = os.path.join(run_dir, "outbox", "score.json") if run_dir else None
+    if not score_path or not os.path.isfile(score_path) or os.path.getsize(score_path) == 0:
+        return "judge produced no score.json"
+    reason = valid_score(read_json(score_path), case)
+    if reason is None:
+        shutil.copyfile(score_path, exp.p("scores", f"{key}.json"))
+        md = os.path.join(run_dir, "outbox", "score.md")
+        if os.path.isfile(md):
+            shutil.copyfile(md, exp.p("scores", f"{key}.md"))
+    return reason
+
+
+def run_judge(exp, cfg, key, launch, handoff, stop, on_run_dir):
+    """One judge launch. `fork-sandbox run --wait` prints the run dir before it
+    waits; on_run_dir(run_dir) records it at once, so a runner stopped while
+    the watcher waits can harvest that same run on restart (stopping the
+    watcher leaves the detached run going) instead of paying for another."""
     spec = exp.spec
     uid = exp.keys[key]["unit"]
     case = exp.case(uid.split(".")[0])
     ev = prepare_evidence(exp, cfg, key, case)
-    branch = f"sbx-lkml-judge-{key}" + (f"-r{attempt}" if attempt > 1 else "")
+    branch = f"sbx-lkml-judge-{key}" + (f"-r{launch}" if launch > 1 else "")
     argv = argv_of(cfg["fork_sandbox_cmd"]) + [
         "run", "--wait", "--wait-timeout", str(int(cfg["judge_wait_timeout"])),
         "--harness", "claude", "--model", spec["judge_model"], "--branch", branch,
         "--checkout", case["review_sha"], "--attach-dir", ev, "--no-services",
         spec["project"], handoff]
-    result = {"attempt": attempt, "branch": branch}
+    result = {"attempt": launch, "branch": branch}
     reason = None
+    run_dir = None
     try:
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, text=True)
         stop.children.add(proc)
+        timer = threading.Timer(cfg["judge_wait_timeout"] + 600, proc.kill)
+        timer.daemon = True
+        timer.start()
         try:
-            out, _ = proc.communicate(timeout=cfg["judge_wait_timeout"] + 600)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            out, _ = proc.communicate()
+            for line in proc.stdout:
+                m = re.match(r"^  run dir:  (.+)$", line.rstrip("\n"))
+                if m and run_dir is None:
+                    run_dir = m.group(1).strip()
+                    on_run_dir(run_dir, branch)
+            proc.wait()
         finally:
+            timer.cancel()
             stop.children.discard(proc)
         result["exit_code"] = proc.returncode
-        m = re.search(r"^  run dir:  (.+)$", out or "", re.M)
-        run_dir = m.group(1).strip() if m else None
         result["run_dir"] = run_dir
-        score_path = os.path.join(run_dir, "outbox", "score.json") if run_dir else None
-        if not score_path or not os.path.isfile(score_path) or os.path.getsize(score_path) == 0:
-            reason = "judge produced no score.json"
+        if stop.requested and run_dir and not os.path.isfile(os.path.join(run_dir, "exit-code")):
+            # The stop cut the watcher short of a run still going; whatever
+            # its outbox holds now may be partial. The restart harvests it.
+            reason = "interrupted before the judge run finished"
         else:
-            score = read_json(score_path)
-            reason = valid_score(score, case)
-            if reason is None:
-                shutil.copyfile(score_path, exp.p("scores", f"{key}.json"))
-                md = os.path.join(run_dir, "outbox", "score.md")
-                if os.path.isfile(md):
-                    shutil.copyfile(md, exp.p("scores", f"{key}.md"))
+            reason = harvest_judge(exp, key, case, run_dir)
     except Exception as e:
         reason = f"runner error: {type(e).__name__}"
+    result["reason"] = reason
+    result["valid"] = reason is None
+    return result
+
+
+def resume_judge(exp, cfg, key, inflight, stop):
+    """Harvest a judge run an earlier runner launched but stopped watching:
+    wait for its exit-code, then read its outbox. Never launches anything."""
+    case = exp.case(exp.keys[key]["unit"].split(".")[0])
+    run_dir = inflight["run_dir"]
+    result = {"attempt": inflight.get("launch"), "branch": inflight.get("branch"),
+              "run_dir": run_dir, "resumed": True}
+    reason = None
+    deadline = time.monotonic() + cfg["judge_wait_timeout"]
+    while not os.path.isfile(os.path.join(run_dir, "exit-code")):
+        if not os.path.isdir(run_dir):
+            reason = "judge run in flight was lost"
+            break
+        if stop.requested:
+            reason = "interrupted while harvesting"
+            break
+        if time.monotonic() > deadline:
+            reason = "judge run in flight did not finish"
+            break
+        time.sleep(max(cfg["poll_interval"], 0.05))
+    if reason is None:
+        try:
+            reason = harvest_judge(exp, key, case, run_dir)
+        except Exception as e:
+            reason = f"runner error: {type(e).__name__}"
     result["reason"] = reason
     result["valid"] = reason is None
     return result
@@ -1279,10 +1327,17 @@ class Runner:
             kind, name, ident = key
             exp = self.exps[name]
             result = box["result"]
+            # A unit cut short by an operator stop is not a failed attempt: it
+            # goes back to pending without spending a retry. A judge keeps its
+            # in-flight run (the watcher stopped, the run did not) to harvest.
+            interrupted = self.stop.requested and not result["valid"]
             if kind == "replay":
                 st = exp.replay_state(ident)
                 reasons = st.get("reasons", [])
-                if result["valid"]:
+                if interrupted:
+                    st["status"] = "pending"
+                    log(f"replay {name}/{ident} interrupted by the stop; stays pending")
+                elif result["valid"]:
                     st.update(status="done", result=result)
                     log(f"replay {name}/{ident} done (attempt {result['attempt']})")
                 else:
@@ -1296,6 +1351,13 @@ class Runner:
             else:
                 st = exp.judge_state(ident)
                 reasons = st.get("reasons", [])
+                if interrupted:
+                    st["status"] = "pending"
+                    log(f"judge {name}/{ident} interrupted by the stop; stays pending"
+                        + (" (its run is harvested on restart)" if st.get("inflight") else ""))
+                    exp.save_judge(ident, st)
+                    continue
+                st.pop("inflight", None)
                 if result["valid"]:
                     st.update(status="done", result=result)
                     log(f"judge {name}/{ident} done")
@@ -1351,16 +1413,33 @@ class Runner:
             cap = min(self.judge_conc, exp.spec["judge_concurrency"] or self.judge_conc)
             if self.running("judge") >= self.judge_conc or self.running("judge", exp.name) >= cap:
                 continue
+            st = exp.judge_state(key)
+            inflight = st.get("inflight")
+            if inflight:
+                # An earlier runner launched this judge and stopped watching
+                # it; the run may still be going. Harvest it, never relaunch.
+                st.update(status="running", started=now())
+                exp.save_judge(key, st)
+                log(f"judge {exp.name}/{key} resumed: harvesting the run already in flight")
+                self.spawn("judge", exp, key, lambda e=exp, k=key, i=inflight:
+                           resume_judge(e, self.cfg, k, i, self.stop))
+                continue
             if not self.gate_ok():
                 return
-            st = exp.judge_state(key)
             attempt = len(st.get("reasons", [])) + 1
-            st.update(status="running", started=now())
+            launch_n = st.get("launches", 0) + 1
+            st.update(status="running", started=now(), launches=launch_n)
             exp.save_judge(key, st)
             handoff = self.handoff_for(exp)
             log(f"judge {exp.name}/{key} launched (attempt {attempt})")
-            self.spawn("judge", exp, key, lambda e=exp, k=key, a=attempt, h=handoff:
-                       run_judge(e, self.cfg, k, a, h, self.stop))
+
+            def record(run_dir, branch, e=exp, k=key, n=launch_n):
+                cur = e.judge_state(k)
+                cur["inflight"] = {"run_dir": run_dir, "branch": branch, "launch": n}
+                e.save_judge(k, cur)
+
+            self.spawn("judge", exp, key, lambda e=exp, k=key, n=launch_n, h=handoff, r=record:
+                       run_judge(e, self.cfg, k, n, h, self.stop, r))
         for exp, uid in self.replay_candidates():
             cap = min(self.replay_conc, exp.spec["replay_concurrency"] or self.replay_conc)
             if self.running("replay") >= self.replay_conc or self.running("replay", exp.name) >= cap:
