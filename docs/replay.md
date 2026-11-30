@@ -191,14 +191,47 @@ has a persona file of that name. `replay.json` records `upstream_head_seeded`:
 being the seeded branch, sha and message id, or `null` when nothing was
 seeded.
 
-The seed is recorded, not used. The replay registers its seat as
-review-target `follow`, and the postmaster reads the upstream-head file only
-for a `sets` seat (the `upstream` extra ref handed to the author seat, and the
-version harvest) or to re-freeze an orphaned target, which cannot happen when
-the review sha is in the project. So a replayed author seat does NOT get the
-`upstream` ref it had live; `replay.json` says so with `review_target:
-"follow"` and `consumed_by_wake: false`. Do not read a non-null `state` as
-evidence that the wake saw it.
+What reads the seed depends on the seat's review-target mode, which the
+operator states: `--review-target-mode follow|sets` (default `follow`). The
+replay cannot read the live site's fleet config, so it never guesses.
+
+With `follow` the seed is recorded, not used: the postmaster reads the
+upstream-head file only for a `sets` seat or to re-freeze an orphaned target,
+which cannot happen when the review sha is in the project. `replay.json` says
+so with `review_target: "follow"` and `consumed_by_wake: false`. Do not read a
+non-null `state` as evidence that the wake saw it.
+
+## Replaying the author seat: `--review-target-mode sets`
+
+Live, the author seat (the one that writes the code and posts each version)
+is registered `review-target: sets`. With `sets` the replay's one-seat
+registry says so too, and the staged postmaster runs its own `sets` paths on
+the seeded file; the replay rebuilds none of them:
+
+- the upstream-head fetch gate: the seeded sha must be in `--project` (the
+  postmaster fetches the branch from `origin` and waits its fetch window
+  first); while it is absent the seat is not woken, and the replay times out;
+- `--extra-ref upstream=<sha>` on the seat's k8s launch;
+- the review-target checkout, which a `sets` seat takes only until it has a
+  lineage branch on the thread (a replay thread never has one);
+- the harvest: a `Version:` reply moves the review target, and an ordinary
+  reply is stamped with the current `X-Version`.
+
+`sets` requires `--k8s`. The staged postmaster hands a local `sets` seat no
+`upstream` ref on a thread with an upstream-head file (it logs
+`upstream-head-local-seat` instead) and no prior-head refs, so a host replay
+would run a different wake from the live one; it is refused with exit 2.
+
+`replay.json` records `review_target_mode` and `upstream_ref`:
+`{expected_sha, received, received_sha, launches, local_seat_event,
+matches_seed}`, read from the launch the postmaster wrote (each k8s wake
+dir's `fs-argv`) and `postmaster.log`, against the seeded file.
+`expected_sha` is `null` when no upstream head was announced before the cut;
+the live postmaster then passes no `upstream` ref, nor does the replay, and
+`matches_seed` is true. For `sets`, `upstream_head_seeded.consumed_by_wake`
+is true when the seeded sha reached the launch. A `sets` wake that was not
+launched with exactly the seeded sha records `faithful: false` and exits 8:
+do not score it.
 
 ## Differences from a live wake
 
@@ -207,7 +240,9 @@ evidence that the wake saw it.
 - Live persona and prompt text depend on what was deployed when the wake spawned; pass the ref and overlay live at that time.
 - A model alias such as `opus` resolves through the CLI version in the live image; pass a full model ID when known.
 - Postmaster refreezes that move a target after a force push without a header cannot be reproduced.
-- The seat is always replayed as review-target `follow`: a `sets` (author) seat gets no `upstream` extra ref and freezes no new version (see Upstream-head state).
+- A seat is replayed as review-target `follow` unless `--review-target-mode sets` says otherwise; a `sets` (author) seat replayed as `follow` gets no `upstream` extra ref and freezes no new version (see Upstream-head state).
+- A live `sets` seat past its first wake checks out its own lineage branch; a replayed one checks out the review target, as a first wake does. The two match when the seat's last version set the target to its branch's tip.
+- A composed (pipeline) `sets` seat is not reproduced: the replay registers no pipeline.
 - A replay whose seat stays silent ends there; a live seat set to `on-silence: retry` is woken again.
 - A live claude or codex seat resumes its own conversation from its earlier wakes on the thread. Without the session options a replay starts the seat fresh, so read that result as what a fresh seat does at the cut.
 
@@ -305,6 +340,7 @@ model: opus                    # replay model; k8s runs accept opus, sonnet, fab
 thinking: xhigh
 timeout: 3600                  # seconds per replay (default 3600)
 mode: k8s                      # k8s | host
+# review_target_mode: sets     # the live seat's review-target: follow (default) | sets; sets needs mode k8s
 k8s:                           # mode k8s only
   env_file: /path/to/k8s.env
   seat_image: registry.example/seat:sha-0123abc
@@ -354,7 +390,11 @@ The `session` block maps one-for-one onto `lkml-replay.sh`'s
 `--session-*` and `--live-cli-version` flags. A replay with a session counts
 only if `replay.json` says `faithful: true`; with `previous_target` it also
 needs the postmaster log's staged-transcript event and a wake that did not
-resume. A replay that exited non-zero, or whose record does not say what its
+resume. With `review_target_mode: sets` every replay is launched with
+`--review-target-mode sets`, and counts only if `replay.json` records that
+mode and an `upstream_ref` whose wake was launched with the seeded upstream
+head (or with none, when none was announced before the cut).
+A replay that exited non-zero, or whose record does not say what its
 case requires, is invalid: it is retried (default 2 retries), then marked
 failed with its reason, and never judged or scored. For k8s the launch model
 and the context window the wake reported are recorded per replay.
@@ -427,7 +467,12 @@ refs pinned under `refs/fork-sandbox/review/<replay thread>/`. Only that
 thread's refs are touched: the thread id must differ from every source thread
 in the spec and from the record's `source_thread`. A host replay shares its
 source thread's id, so host mode deletes no refs; clean those after the last
-one. Logs, `status` and reports carry metadata only (ids, exit codes,
+one. A k8s wake's branch, `sbx-mail-<first 8 of the thread>-<seat>-<seq>`,
+is fetched back into the project; the runner deletes the branches the
+replay's own run records name, in that exact shape, with `git branch -D`
+(which refuses a checked-out branch). A branch name carries only the
+thread's first 8 hex, so nothing is deleted when that prefix matches any
+source thread's. Logs, `status` and reports carry metadata only (ids, exit codes,
 counts, paths, costs, verdicts), never message or transcript contents.
 
 ### Status and report
