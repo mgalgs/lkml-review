@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+# lkml-experiment-test.sh -- exercise scripts/lkml-experiment.py.
+#
+# No model, cluster or network: the replay script and the fork-sandbox
+# command are stubs (tests/lkml-experiment-test.d/) that write canned
+# replay.json, replies, summaries and score.json files, steered by files in
+# a per-scenario control dir ($CTL). The project is a synthetic git repo.
+#
+# Usage: tests/lkml-experiment-test.sh
+set -uo pipefail
+repo=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
+exp_py=$repo/scripts/lkml-experiment.py
+d=$repo/tests/lkml-experiment-test.d
+pass=0 fail=0
+ok() { printf 'ok   %s\n' "$1"; pass=$((pass+1)); }
+no() { printf 'FAIL %s\n' "$1"; fail=$((fail+1)); }
+check() { if "$@"; then ok "$label"; else no "$label"; fi; }
+tmp=$(mktemp -d /var/tmp/claude-scratch/lkml-experiment-test.XXXXXX)
+trap '[[ -z "${KEEP_EXPERIMENT_TEST_TMP:-}" ]] && rm -rf -- "$tmp"' EXIT
+export LKML_EXPERIMENT_REPLAY_SCRIPT=$d/replay-stub.py LKML_EXPERIMENT_FORK_SANDBOX=$d/fs-stub.py
+export LKML_EXPERIMENT_PERSONAS_REPO=$repo LKML_EXPERIMENT_WORK_ROOT=$tmp/work
+
+# ---- fixtures ------------------------------------------------------------
+project=$tmp/project
+git init -q "$project"
+git -C "$project" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false commit -q --allow-empty -m 'synthetic reviewed commit'
+sha=$(git -C "$project" rev-parse HEAD)
+src_tid=11111111-1111-4111-8111-111111111111
+python3 - "$tmp/thread.json" "$sha" "$src_tid" <<'PY'
+import json, sys
+path, sha, tid = sys.argv[1:]
+ids = [f'00000000-0000-4000-8000-{i:012d}' for i in (1, 2, 3)]
+msgs = []
+for i, to in enumerate((['@core'], ['@tests'], ['@core']), 1):
+    h = [['Message-ID', ids[i-1]], ['Thread-ID', tid], ['From', '@author'], ['To', ', '.join(to)]]
+    if i == 3:
+        h += [['X-Review-Target', 'main ' + sha], ['X-Review-Target-Set', 'main ' + sha]]
+    msgs.append({'seq': i, 'id': ids[i-1], 'headers': h, 'from': '@author', 'to': to, 'cc': [],
+                 'body': 'synthetic body\n', 'attachments': []})
+json.dump({'thread': tid, 'messages': msgs}, open(path, 'w'))
+PY
+printf '# Defects\n\n## D1 tenant-key\nSite: cache_key. Failure: key omits the tenant.\n' > "$tmp/defects.md"
+printf '# Rubric\n\nScore caught, partly or missed.\n' > "$tmp/rubric.md"
+printf '{"timestamp":"2026-01-01T00:00:01Z","message":"TRANSCRIPT-MARKER-0"}\n' > "$tmp/session.jsonl"
+printf 'K8S_NAMESPACE=fixture\n' > "$tmp/k8s.env"
+mkdir "$tmp/overlay"; printf 'persona\n' > "$tmp/overlay/core.md"
+read -r new_ref old_ref < <(git -C "$repo" rev-list --max-count=2 HEAD | tr '\n' ' ')
+[[ -n "$old_ref" && "$old_ref" != "$new_ref" ]] || { echo 'FAIL need two commits in the repo'; exit 1; }
+sid=0123abcd-0000-4000-8000-000000000001
+prev_target=$(printf 'c%.0s' {1..40})
+ARM_C=quokka ARM_T=walrus
+
+# mkspec <path> <name> <mode> <reps>: a two-arm, two-case spec (an escape case
+# and a control case whose wake follows a moved review target).
+mkspec() {
+    local path=$1 name=$2 mode=$3 reps=$4
+    {
+        cat <<SPEC
+name: $name
+seat: core
+project: $project
+reps: $reps
+model: opus
+thinking: high
+timeout: 60
+mode: $mode
+control_arm: $ARM_C
+test_arm: $ARM_T
+rubric: $tmp/rubric.md
+judge_model: claude-judge-model
+seed: fixed-seed
+arms:
+  $ARM_C: {personas_ref: $old_ref}
+  $ARM_T: {personas_ref: $new_ref, personas_overlay: $tmp/overlay}
+cases:
+  - {id: esc1, kind: escape, export: $tmp/thread.json, cut: 3, defects: $tmp/defects.md}
+  - id: ctl1
+    kind: control
+    export: $tmp/thread.json
+    cut: 3
+    session: {transcript: $tmp/session.jsonl, id: $sid, cut: "2026-01-01T00:00:05Z", live_cli_version: 9.9.9, previous_target: $prev_target}
+SPEC
+        [[ "$mode" != k8s ]] || printf 'k8s: {env_file: %s, seat_image: "registry.example/seat:sha-ab12"}\n' "$tmp/k8s.env"
+    } > "$path"
+}
+
+# world <label>: a fresh root and control dir; exports R and CTL.
+world() {
+    R=$tmp/root-$1 CTL=$tmp/ctl-$1
+    mkdir -p "$R/queue" "$CTL"
+    export CTL R
+    cat > "$tmp/gate.sh" <<'G'
+#!/bin/sh
+[ ! -e "$CTL/pause" ]
+G
+    # shellcheck disable=SC2016 # the stub expands these when it runs.
+    printf '#!/bin/sh\necho "$1 $2" >> "$CTL/settle.log"\n' > "$tmp/settle.sh"
+    chmod +x "$tmp/gate.sh" "$tmp/settle.sh"
+    cat > "$R/runner.yaml" <<YAML
+poll_interval: 0.02
+launch_interval: 0
+quota_interval: 0.3
+replay_concurrency: 4
+judge_concurrency: 4
+quota_gate: $tmp/gate.sh
+on_settle: $tmp/settle.sh
+YAML
+}
+runit() { python3 -I "$exp_py" --root "$R" "$@"; }
+count() { [[ -f "$1" ]] && wc -l < "$1" || echo 0; }
+# setoutcomes <control-arm outcomes> <test-arm outcomes> for case esc1, as json lists.
+setoutcomes() {
+    printf '{"esc1.%s": %s, "esc1.%s": %s}\n' "$ARM_C" "$1" "$ARM_T" "$2" > "$CTL/outcome.json"
+}
+verdict() { runit report "$1" 2>/dev/null | sed -n 's/^VERDICT: //p'; }
+
+# ---- validation ----------------------------------------------------------
+world val
+mkspec "$R/good.yaml" valid host 2
+label='validate accepts a good spec'; check runit validate "$R/good.yaml"
+bad() { # name sed-expr expected-text
+    sed "$2" "$R/good.yaml" > "$R/bad-$1.yaml"
+    runit validate "$R/bad-$1.yaml" > "$R/bad-$1.out" 2>&1
+    local rc=$?
+    [[ $rc -ne 0 ]] && grep -q -- "$3" "$R/bad-$1.out"
+}
+label='validate refuses a missing rubric'; check bad rubric "s|^rubric: .*|rubric: $tmp/nope.md|" 'rubric: file does not exist'
+label='validate refuses an unknown arm ref'; check bad ref "s|personas_ref: $old_ref|personas_ref: 0000000000000000000000000000000000000000|" 'does not resolve'
+label='validate refuses a partial bar'; check bad bar '/^seed:/a bar: {test_catch_min: 3}' "missing field 'control_catch_max'"
+label='validate refuses a case cut not addressed to the seat'; check bad cut '/id: esc1/s/cut: 3/cut: 2/' 'not addressed to @core'
+label='validate refuses a missing defects file'; check bad defects "s|defects: .*}|defects: $tmp/none.md}|" 'defects: file does not exist'
+label='validate refuses an unknown key'; check bad key '/^seed:/a surprise: 1' "unknown key 'surprise'"
+label='validate refuses a duplicate key'; check bad dup '/^seed:/a seat: core' 'duplicate key'
+label='validate refuses equal control and test arms'; check bad arms "s/^test_arm: .*/test_arm: $ARM_C/" 'must differ'
+cp "$R/bad-cut.yaml" "$R/queue/bad.yaml"; cp "$R/good.yaml" "$R/queue/good.yaml"
+sed -i 's/^name: valid/name: valid-two/' "$R/queue/good.yaml"
+sed -i 's/^name: .*/name: halfrun/' "$R/queue/bad.yaml"
+runit run > "$R/run.out" 2>&1; rc=$?
+label='run exits 0 with a rejected spec in the queue'; check test "$rc" -eq 0
+label='a rejected spec is reported'; check grep -q 'bad.yaml rejected' "$R/run.out"
+label='a rejected spec leaves no experiment directory'; check test ! -e "$R/halfrun"
+label='a rejected spec launches nothing'; check bash -c "! grep -q halfrun '$CTL/replay.log' 2>/dev/null"
+label='the good spec beside it still runs'; check test -f "$R/valid-two/results.md"
+label='prepare-only copies are removed'; check bash -c "[[ -z \$(ls '$tmp/work' | grep '^validate-') ]]"
+
+# ---- scenario A: k8s, PASS, blindness, cleanup, on-settle, idempotence ----
+world a
+mkspec "$R/queue/a.yaml" exp-one k8s 5
+setoutcomes '["missed","missed","missed","missed","missed"]' '["caught","caught","caught","caught","partly"]'
+printf '{"ctl1.%s": [["real"],[],[],[],[]], "ctl1.%s": [["wrong"],[],[],[],[]]}\n' "$ARM_T" "$ARM_C" > "$CTL/blocking.json"
+git -C "$project" update-ref "refs/fork-sandbox/review/$src_tid/head-1" "$sha"
+printf '["esc1.%s.1"]\n' "$ARM_T" > "$CTL/tid-is-source.json"
+runit run > "$R/run.out" 2>&1; rc=$?
+label='A: run exits 0'; check test "$rc" -eq 0
+label='A: exactly cases x arms x reps replays'; check test "$(count "$CTL/replay.log")" -eq 20
+label='A: exactly one judge per replay'; check test "$(count "$CTL/judge.log")" -eq 20
+label='A: verdict PASS (boundary noise of exactly 1 allowed)'; check test "$(verdict exp-one)" = PASS
+label='A: results.md written'; check test -f "$R/exp-one/results.md"
+label='A: on-settle ran once with name and report path'; check test "$(cat "$CTL/settle.log")" = "exp-one $R/exp-one/results.md"
+before=$(count "$CTL/replay.log")
+runit run > "$R/run2.out" 2>&1; rc=$?
+label='A: a second run exits 0'; check test "$rc" -eq 0
+label='A: a second run launches nothing'; check test "$(count "$CTL/replay.log")" -eq "$before" -a "$(count "$CTL/judge.log")" -eq 20
+label='A: on-settle did not run again'; check test "$(count "$CTL/settle.log")" -eq 1
+label='A: the bar is written into the spec copy'; check python3 -I - "$R/exp-one/spec.json" <<'PY'
+import json, sys
+bar = json.load(open(sys.argv[1]))['bar']
+assert bar == {'test_catch_min': 3, 'control_catch_max': 1, 'escape_fraction': 0.5, 'noise_excess_per_5': 1}, bar
+PY
+label='A: the replay launch carried the arm flags'; check python3 -I - "$CTL/replay.log" "$new_ref" "$tmp/overlay" "$sid" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+t = [r for r in rows if r['ref'] == sys.argv[2] and r['unit'].startswith('ctl1')][0]['argv']
+assert '--personas-overlay' in t and sys.argv[3] in t and '--k8s' in t and sys.argv[4] in t
+assert '--session-previous-target' in t and '--seat-image' in t
+PY
+label='A: kept the replay record, summary and reply'; check bash -c "[[ -f '$R/exp-one/replays/esc1.$ARM_T.2/replay.json' && -f '$R/exp-one/replays/esc1.$ARM_T.2/summary.json' && -f '$R/exp-one/replays/esc1.$ARM_T.2/reply.msg' ]]"
+label='A: work dirs (seeded transcript) removed'; check bash -c "[[ -z \$(ls '$tmp/work' | grep '^exp-one') ]]"
+label='A: k8s fork run dirs removed'; check bash -c "[[ -z \$(ls '$CTL/k8s' 2>/dev/null) ]]"
+label="A: the replay thread's refs were deleted"; check python3 -I - "$project" "$src_tid" <<'PY'
+import subprocess, sys
+out = subprocess.check_output(['git', '-C', sys.argv[1], 'for-each-ref', '--format=%(refname)', 'refs/fork-sandbox/review/'], text=True).split()
+assert out == [f'refs/fork-sandbox/review/{sys.argv[2]}/head-1'], out
+PY
+label='A: launch model and context window recorded'; check python3 -I - "$R/exp-one/state/replay/esc1.$ARM_T.2.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))['result']['meta']
+assert r['launch_model'] == 'opus' and r['init_model'] == 'opus' and r['context_window'] == {'opus': 1000000}, r
+PY
+label='A: blindness (evidence, args, branches, key map, launch order)'; check python3 -I - "$R" "$CTL" exp-one "$ARM_C" "$ARM_T" "$old_ref" "$new_ref" "$tmp/overlay" <<'PY'
+import json, os, sys
+root, ctl, name, *secrets = sys.argv[1:]
+keys = json.load(open(f'{root}/{name}/keys.json'))
+rows = [json.loads(l) for l in open(f'{ctl}/judge.log')]
+for r in rows:
+    blob = ' '.join(r['argv'])
+    assert not any(s in blob for s in secrets), blob
+    assert r['branch'].startswith('sbx-lkml-judge-j') and r['branch'].split('-')[-1] in keys, r['branch']
+    assert sorted(os.listdir(r['ev'])) == ['defects.md', 'review.md', 'rubric.md'], os.listdir(r['ev'])
+    assert not os.path.abspath(r['ev']).startswith(os.path.abspath(f'{root}/{name}/'))
+for dirpath, _, files in os.walk(f'{root}/.judge'):
+    for f in files:
+        text = open(os.path.join(dirpath, f), errors='replace').read()
+        assert not any(s in text for s in secrets), os.path.join(dirpath, f)
+assert not os.path.abspath(f'{root}/{name}/keys.json').startswith(os.path.abspath(f'{root}/.judge'))
+arms = [keys[r['branch'].split('-')[-1]]['unit'].split('.')[1] for r in rows]
+changes = sum(1 for a, b in zip(arms, arms[1:]) if a != b)
+assert changes >= 3, arms        # a grouped order has one change
+PY
+label='A: nothing marked as transcript content reached any log or report'; check bash -c "! grep -rq 'TRANSCRIPT-MARKER' '$R' '$R/run.out'"
+label='A: status shows counts, not contents'; runit status > "$R/status.out"; check bash -c "grep -q 'replays 20 done 0 running 0 failed 0 pending of 20' '$R/status.out' && grep -q 'judges 20 done' '$R/status.out' && ! grep -q 'Review text' '$R/status.out'"
+label='A: results.md has the arithmetic and no reply text'; check bash -c "grep -q 'proves on 1 of 1 escape cases' '$R/exp-one/results.md' && ! grep -q 'Review text' '$R/exp-one/results.md'"
+
+# ---- scenario B: host mode, FAIL on the escape side ----------------------
+world b
+mkspec "$R/queue/b.yaml" exp-two host 5
+setoutcomes '["missed","missed","missed","missed","missed"]' '["caught","caught","partly","partly","partly"]'
+git -C "$project" update-ref -d "refs/fork-sandbox/review/$src_tid/head-1"
+git -C "$project" update-ref "refs/fork-sandbox/review/$src_tid/head-1" "$sha"
+runit run > "$R/run.out" 2>&1
+label='B: FAIL on the escape side (partly is not a catch)'; check test "$(verdict exp-two)" = FAIL
+label='B: the arithmetic names the escape shortfall'; check bash -c "runit() { python3 -I '$exp_py' --root '$R' \"\$@\"; }; runit report exp-two | grep -q 'test caught 2/5 (need >= 3)'"
+label='B: a host replay shares the source thread, so its refs are left alone'; check bash -c "git -C '$project' rev-parse --verify -q refs/fork-sandbox/review/$src_tid/head-1 >/dev/null"
+
+# ---- scenario C: FAIL on the noise side ----------------------------------
+world c
+mkspec "$R/queue/c.yaml" exp-three host 5
+setoutcomes '["missed","missed","missed","missed","missed"]' '["caught","caught","caught","caught","caught"]'
+printf '{"ctl1.%s": [["wrong"],["wrong"],["plausible"],[],[]], "ctl1.%s": [["real"],[],[],[],[]]}\n' "$ARM_T" "$ARM_C" > "$CTL/blocking.json"
+runit run > "$R/run.out" 2>&1
+label='C: FAIL on the noise side'; check test "$(verdict exp-three)" = FAIL
+label='C: the arithmetic names the noise excess'; check bash -c "python3 -I '$exp_py' --root '$R' report exp-three | grep -q 'excess 3 (allowed 1)'"
+
+# ---- scenario D: retries, failures, invalid replays, INCONCLUSIVE --------
+world d
+mkspec "$R/queue/d.yaml" exp-four host 5
+setoutcomes '["missed","missed","missed","missed","missed"]' '["caught","caught","caught","caught","caught"]'
+printf '{"esc1.%s.3": {"until_attempt": 99, "mode": "exit"}, "ctl1.%s.1": {"until_attempt": 99, "mode": "unfaithful"}, "ctl1.%s.4": {"until_attempt": 99, "mode": "nostaged"}, "esc1.%s.2": {"until_attempt": 2, "mode": "exit"}}\n' "$ARM_T" "$ARM_T" "$ARM_C" "$ARM_C" > "$CTL/replay-fail.json"
+touch "$CTL/judge-nofile-first"
+runit run > "$R/run.out" 2>&1; rc=$?
+label='D: run exits 0 with failed units'; check test "$rc" -eq 0
+label='D: failed units were launched 3 times (2 retries), a flaky one succeeded on its third'; check test "$(count "$CTL/replay.log")" -eq 28
+label='D: an invalid replay is never judged (17 valid x 2 judge attempts)'; check test "$(count "$CTL/judge.log")" -eq 34
+label='D: INCONCLUSIVE with the missing cell named'; check bash -c "python3 -I '$exp_py' --root '$R' report exp-four | grep -q 'esc1/$ARM_T: 4/5 valid scored reps' && [[ \$(python3 -I '$exp_py' --root '$R' report exp-four | sed -n 's/^VERDICT: //p') = INCONCLUSIVE ]]"
+label='D: failures are listed with their reasons'; check bash -c "grep -q 'esc1.$ARM_T.3 (replay): replay exited 4' '$R/exp-four/results.md' && grep -q 'replay not faithful' '$R/exp-four/results.md' && grep -q 'no staged previous-transcript' '$R/exp-four/results.md'"
+label='D: status counts the failed units'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q 'replays 17 done 0 running 3 failed' || python3 -I '$exp_py' --root '$R' status | grep -q '17 done 0 running 3 failed'"
+label='D: on-settle ran once even with failures'; check test "$(count "$CTL/settle.log")" -eq 1
+
+# ---- scenario E: kill the runner mid-way, restart -----------------------
+world e
+mkspec "$R/queue/e.yaml" exp-five host 5
+setoutcomes '["missed","missed","missed","missed","missed"]' '["caught","caught","caught","caught","caught"]'
+printf '0.4\n' > "$CTL/replay-sleep.json"
+printf 'replay_concurrency: 2\n' >> "$R/runner.yaml"; sed -i '0,/^replay_concurrency: 4$/{/^replay_concurrency: 4$/d}' "$R/runner.yaml"
+python3 -I "$exp_py" --root "$R" run > "$R/run1.out" 2>&1 &
+pid=$!
+for _ in $(seq 1 200); do [[ $(count "$CTL/replay.log") -ge 6 ]] && break; sleep 0.05; done
+kill -9 "$pid"; wait "$pid" 2>/dev/null
+sleep 1                                       # let orphaned stubs finish
+ls "$R/exp-five/state/replay" > "$CTL/states-before.txt"
+python3 -I - "$R/exp-five/state/replay" > "$CTL/done-before.txt" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+for fn in sorted(os.listdir(d)):
+    if json.load(open(os.path.join(d, fn))).get('status') == 'done':
+        print(fn[:-5])
+PY
+before_done=$(count "$CTL/done-before.txt")
+label='E: some units had finished before the kill'; check test "$before_done" -ge 1
+runit status > "$R/status-mid.out"
+label='E: status reads the files without the runner'; check grep -q 'runner: not running' "$R/status-mid.out"
+runit run > "$R/run2.out" 2>&1; rc=$?
+label='E: the restart exits 0'; check test "$rc" -eq 0
+label='E: a unit finished before the kill never ran again'; check python3 -I - "$CTL/replay.log" "$CTL/done-before.txt" <<'PY'
+import json, sys, collections
+n = collections.Counter(json.loads(l)['unit'] for l in open(sys.argv[1]))
+for unit in open(sys.argv[2]).read().split():
+    assert n[unit] == 1, (unit, n[unit])
+PY
+label='E: every unit ends done'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q 'replays 20 done 0 running 0 failed 0 pending of 20'"
+label='E: judges ran once per replay after the restart'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q 'judges 20 done'"
+
+# ---- scenario F: quota gate, lock, launch interval -----------------------
+world f
+mkspec "$R/queue/f.yaml" exp-six host 2
+setoutcomes '["caught","caught"]' '["caught","caught"]'
+touch "$CTL/pause"
+python3 -I "$exp_py" --root "$R" run > "$R/run.out" 2>&1 &
+pid=$!
+sleep 1.5
+label='F: no replay launched while the gate fails'; check test "$(count "$CTL/replay.log")" -eq 0
+runit status > "$R/status-paused.out"
+label='F: status says paused and counts the waiting units'; check bash -c "grep -q 'paused on the quota gate' '$R/status-paused.out' && grep -q 'waiting on quota 8' '$R/status-paused.out'"
+runit run > "$R/run-b.out" 2>&1; rc=$?
+label='F: a second runner on the same root refuses'; check test "$rc" -eq 3
+rm -f "$CTL/pause"
+wait "$pid"; rc=$?
+label='F: the runner finishes once the gate opens'; check test "$rc" -eq 0 -a "$(count "$CTL/replay.log")" -eq 8
+label='F: one pause line and one resume line, not one per check'; check test "$(grep -c 'quota gate: paused' "$R/run.out")" -eq 1 -a "$(grep -c 'quota gate: resumed' "$R/run.out")" -eq 1
+
+world g
+mkspec "$R/queue/g.yaml" exp-seven host 2
+setoutcomes '["caught","caught"]' '["caught","caught"]'
+sed -i 's/^launch_interval: 0$/launch_interval: 1/' "$R/runner.yaml"
+runit run > "$R/run.out" 2>&1
+label='G: eight launches spaced by at least the interval'; check python3 -I - "$CTL/replay.log" <<'PY'
+import json, sys
+t = [json.loads(l)['t'] for l in open(sys.argv[1])]
+assert len(t) == 8, t
+gaps = [b - a for a, b in zip(t, t[1:])]
+assert min(gaps) >= 0.95, gaps
+PY
+
+# ---- scenario I: every judge fails -------------------------------------
+world i
+mkspec "$R/queue/i.yaml" exp-eight host 1
+touch "$CTL/judge-nofile-always"
+runit run > "$R/run.out" 2>&1
+label='I: a judge that never writes a score is retried twice, then failed'; check test "$(count "$CTL/judge.log")" -eq 12
+label='I: failed judges make the verdict INCONCLUSIVE'; check test "$(verdict exp-eight)" = INCONCLUSIVE
+label='I: status counts failed judges'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q 'judges 0 done 0 running 4 failed'"
+
+printf '%s passed, %s failed\n' "$pass" "$fail"
+((fail==0))

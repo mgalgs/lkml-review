@@ -87,6 +87,7 @@ PORCELAIN=(
     lkml-author-finalize.sh
     lkml-author-finalize-bundle.sh
     lkml-cover.sh
+    lkml-experiment.py
     lkml-fleet.sh
     lkml-fleet-kickoff.sh
     lkml-fleet-status.sh
@@ -95,6 +96,7 @@ PORCELAIN=(
     lkml-mailbox.sh
     lkml-panel-state.py
     lkml-render.py
+    lkml-replay.sh
     lkml-revise.sh
     lkml-round.sh
     lkml-series.sh
