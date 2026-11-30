@@ -132,6 +132,8 @@ label='validate refuses a case cut not addressed to the seat'; check bad cut '/i
 label='validate refuses a missing defects file'; check bad defects "s|defects: .*}|defects: $tmp/none.md}|" 'defects: file does not exist'
 label='validate refuses an unknown key'; check bad key '/^seed:/a surprise: 1' "unknown key 'surprise'"
 label='validate refuses a duplicate key'; check bad dup '/^seed:/a seat: core' 'duplicate key'
+label='validate refuses an unknown review_target_mode'; check bad rtm '/^seed:/a review_target_mode: lead' 'review_target_mode: must be follow or sets'
+label='validate refuses review_target_mode sets on the host'; check bad rtmhost '/^seed:/a review_target_mode: sets' 'review_target_mode: sets needs mode k8s'
 label='validate refuses equal control and test arms'; check bad arms "s/^test_arm: .*/test_arm: $ARM_C/" 'must differ'
 cp "$R/bad-cut.yaml" "$R/queue/bad.yaml"; cp "$R/good.yaml" "$R/queue/good.yaml"
 sed -i 's/^name: valid/name: valid-two/' "$R/queue/good.yaml"
@@ -151,6 +153,11 @@ setoutcomes '["missed","missed","missed","missed","missed"]' '["caught","caught"
 printf '{"ctl1.%s": [["real"],[],[],[],[]], "ctl1.%s": [["wrong"],[],[],[],[]]}\n' "$ARM_T" "$ARM_C" > "$CTL/blocking.json"
 git -C "$project" update-ref "refs/fork-sandbox/review/$src_tid/head-1" "$sha"
 printf '["esc1.%s.1"]\n' "$ARM_T" > "$CTL/tid-is-source.json"
+# A live wake branch of the source thread, and an unrelated branch a run
+# record names: neither is the replay's to delete.
+git -C "$project" branch -f "sbx-mail-${src_tid:0:8}-core-9" "$sha"
+git -C "$project" branch -f keep-me "$sha"
+printf '["esc1.%s.2"]\n' "$ARM_C" > "$CTL/rogue-branch.json"
 runit run > "$R/run.out" 2>&1; rc=$?
 label='A: run exits 0'; check test "$rc" -eq 0
 label='A: exactly cases x arms x reps replays'; check test "$(count "$CTL/replay.log")" -eq 20
@@ -182,6 +189,20 @@ label="A: the replay thread's refs were deleted"; check python3 -I - "$project" 
 import subprocess, sys
 out = subprocess.check_output(['git', '-C', sys.argv[1], 'for-each-ref', '--format=%(refname)', 'refs/fork-sandbox/review/'], text=True).split()
 assert out == [f'refs/fork-sandbox/review/{sys.argv[2]}/head-1'], out
+PY
+label="A: the replay threads' wake branches were deleted, the source thread's and others kept"; check python3 -I - "$project" "$src_tid" <<'PY'
+import subprocess, sys
+out = subprocess.check_output(['git', '-C', sys.argv[1], 'for-each-ref', '--format=%(refname:short)', 'refs/heads/'], text=True).split()
+src = sys.argv[2][:8]
+assert 'keep-me' in out, out
+assert sorted(b for b in out if b.startswith('sbx-mail-')) == [f'sbx-mail-{src}-core-1', f'sbx-mail-{src}-core-9'], out
+PY
+label='A: a follow spec freezes and passes review_target_mode follow'; check python3 -I - "$R/exp-one/spec.json" "$CTL/replay.log" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))['review_target_mode'] == 'follow'
+for r in (json.loads(l) for l in open(sys.argv[2])):
+    a = r['argv']
+    assert a[a.index('--review-target-mode') + 1] == 'follow', a
 PY
 label='A: launch model and context window recorded'; check python3 -I - "$R/exp-one/state/replay/esc1.$ARM_T.2.json" <<'PY'
 import json, sys
@@ -256,6 +277,36 @@ label='D: INCONCLUSIVE with the missing cell named'; check bash -c "python3 -I '
 label='D: failures are listed with their reasons'; check bash -c "grep -q 'esc1.$ARM_T.3 (replay): replay exited 4' '$R/exp-four/results.md' && grep -q 'replay not faithful' '$R/exp-four/results.md' && grep -q 'no staged previous-transcript' '$R/exp-four/results.md'"
 label='D: status counts the failed units'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q 'replays 17 done 0 running 3 failed' || python3 -I '$exp_py' --root '$R' status | grep -q '17 done 0 running 3 failed'"
 label='D: on-settle ran once even with failures'; check test "$(count "$CTL/settle.log")" -eq 1
+
+# ---- scenario S: a sets (author) seat --------------------------------------
+world s
+mkspec "$R/queue/s.yaml" exp-sets k8s 2
+sed -i '/^seed:/a review_target_mode: sets' "$R/queue/s.yaml"
+setoutcomes '["missed","missed"]' '["caught","caught"]'
+printf '{"esc1.%s.1": {"until_attempt": 1, "mode": "noupstream"}}\n' "$ARM_T" > "$CTL/replay-fail.json"
+runit run > "$R/run.out" 2>&1; rc=$?
+label='S: run exits 0'; check test "$rc" -eq 0
+label='S: spec.json freezes review_target_mode sets'; check python3 -I - "$R/exp-sets/spec.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))['review_target_mode'] == 'sets'
+PY
+label='S: every replay is launched with --review-target-mode sets'; check python3 -I - "$CTL/replay.log" <<'PY'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1])]
+assert len(rows) == 9, len(rows)
+for r in rows:
+    a = r['argv']
+    assert a[a.index('--review-target-mode') + 1] == 'sets', a
+PY
+label='S: a replay without the received upstream ref is invalid and retried'; check python3 -I - "$R/exp-sets/state/replay/esc1.$ARM_T.1.json" "$CTL/replay.log" "esc1.$ARM_T.1" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+rows = [json.loads(l) for l in open(sys.argv[2]) if json.loads(l)['unit'] == sys.argv[3]]
+assert [r['attempt'] for r in rows] == [1, 2], rows
+assert st['status'] == 'done' and st['result']['valid'] and st['result']['attempt'] == 2, st
+assert any('seeded upstream head' in str(x) for x in st.get('reasons', [])), st
+PY
+label='S: the replay branches are gone'; check bash -c "[[ -z \$(git -C '$project' for-each-ref --format='%(refname:short)' refs/heads/ | grep '^sbx-mail-' | grep -v '^sbx-mail-${src_tid:0:8}-') ]]"
 
 # ---- scenario E: kill the runner mid-way, restart -----------------------
 world e

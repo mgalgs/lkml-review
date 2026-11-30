@@ -274,7 +274,7 @@ SPEC_KEYS = ("name", "seat", "project", "reps", "model", "thinking", "timeout",
              "control_arm", "test_arm", "cases", "rubric", "judge_model",
              "judge_prompt", "bar", "seed", "replay_concurrency",
              "judge_concurrency", "launch_interval", "replay_retries",
-             "judge_retries", "allow_unmapped_k8s_model")
+             "judge_retries", "allow_unmapped_k8s_model", "review_target_mode")
 CASE_KEYS = ("id", "kind", "export", "cut", "attachments_dir",
              "allow_missing_attachments", "defects", "review_sha", "session")
 SESSION_KEYS = ("transcript", "id", "cut", "live_cli_version", "previous_target")
@@ -381,6 +381,15 @@ def validate_spec(spec_path, cfg, deep=True):
             spec["k8s"] = {"env_file": env_file, "seat_image": image}
     elif mode == "host" and raw.get("k8s"):
         errors.append("k8s: given, but mode is host")
+    # The live seat's review-target mode, stated, never inferred: a `sets`
+    # (author) seat is handed the thread's upstream head only on a k8s wake,
+    # so lkml-replay.sh refuses it on the host.
+    rtm = raw.get("review_target_mode", "follow")
+    if rtm not in ("follow", "sets"):
+        errors.append("review_target_mode: must be follow or sets")
+    elif rtm == "sets" and mode != "k8s":
+        errors.append("review_target_mode: sets needs mode k8s")
+    spec["review_target_mode"] = rtm
     fs = raw.get("fork_sandbox")
     spec["fork_sandbox"] = None
     if fs is not None:
@@ -556,7 +565,8 @@ def replay_argv(spec, case, arm, work, cfg, extra=()):
             "--seat", spec["seat"], "--personas-ref", a["personas_ref"],
             "--project", spec["project"], "--model", spec["model"],
             "--thinking", spec["thinking"], "--timeout", str(spec["timeout"]),
-            "--work-dir", work]
+            "--work-dir", work,
+            "--review-target-mode", spec.get("review_target_mode", "follow")]
     if a["personas_overlay"]:
         argv += ["--personas-overlay", a["personas_overlay"]]
     if case["attachments_dir"]:
@@ -761,6 +771,52 @@ def delete_replay_refs(project, tid, forbidden):
     return deleted
 
 
+def replay_wake_branches(work, tid, seat):
+    """The wake branches the replay's own postmaster recorded for its own runs.
+
+    A k8s wake's branch, sbx-mail-<first 8 of the thread>-<seat>-<seq>, is
+    fetched back into the project repo. Read from the run records in the
+    replay's work dir, and kept only in that exact shape for the replay's
+    thread; delete_replay_branches applies the source-thread guard.
+    """
+    runs = os.path.join(work, "mail", ".postmaster", "runs")
+    if not isinstance(tid, str) or not UUID.match(tid) or not os.path.isdir(runs):
+        return []
+    shape = re.compile(r"^sbx-mail-" + re.escape(tid[:8]) + "-" + re.escape(seat) + r"-[0-9A-Za-z]+$")
+    found = []
+    for name in sorted(os.listdir(runs)):
+        if not name.endswith(".env"):
+            continue
+        for line in open(os.path.join(runs, name), errors="replace"):
+            if line.startswith("BRANCH="):
+                branch = line[len("BRANCH="):].strip()
+                if shape.match(branch) and branch not in found:
+                    found.append(branch)
+    return found
+
+
+def delete_replay_branches(project, tid, branches, forbidden):
+    """Delete the replay wake's own branches from the project, and only those.
+
+    A branch name carries only the first 8 hex of its thread, so the guard is
+    on that prefix: nothing is deleted when the replay's thread shares it
+    with any source thread in the spec. `git branch -D` refuses a branch
+    checked out in a worktree.
+    """
+    if not isinstance(tid, str) or not UUID.match(tid) or tid in forbidden \
+            or any(f[:8] == tid[:8] for f in forbidden):
+        return ["skipped"]
+    deleted = []
+    for branch in branches:
+        if not branch.startswith(f"sbx-mail-{tid[:8]}-") or ".." in branch:
+            continue
+        if any(branch.startswith(f"sbx-mail-{f[:8]}-") for f in forbidden):
+            continue
+        if git(project, "branch", "-D", "--", branch).returncode == 0:
+            deleted.append(branch)
+    return deleted
+
+
 def run_replay(exp, cfg, uid, attempt, stop):
     """One replay attempt. Returns the unit state dict (status done or a reason)."""
     spec = exp.spec
@@ -824,8 +880,14 @@ def run_replay(exp, cfg, uid, attempt, stop):
         reason = f"runner error: {type(e).__name__}"
     finally:
         # Cleanup: the work dir (it holds the seeded live transcript), the k8s
-        # fork run dir, and the review refs the replay pinned for its own thread.
+        # fork run dir, and the review refs and wake branches the replay's own
+        # thread left in the project.
         cleanup_note = []
+        wake_branches = []
+        try:
+            wake_branches = replay_wake_branches(work, tid, spec["seat"])
+        except Exception as e:
+            cleanup_note.append(f"wake branches unread: {type(e).__name__}")
         try:
             if k8s_dir and os.path.isdir(k8s_dir) and not stop.protected(k8s_dir, exp, cfg):
                 # The path is read from a file the replay's run dir holds:
@@ -849,6 +911,8 @@ def run_replay(exp, cfg, uid, attempt, stop):
             if spec["mode"] == "k8s" and tid:
                 deleted = delete_replay_refs(spec["project"], replay_tid, forbidden)
                 cleanup_note.append(f"refs deleted: {len(deleted)}" if deleted != ["skipped"] else "refs skipped")
+                deleted = delete_replay_branches(spec["project"], tid, wake_branches, forbidden)
+                cleanup_note.append(f"branches deleted: {len(deleted)}" if deleted != ["skipped"] else "branches skipped")
             else:
                 cleanup_note.append("refs left (host replays share the source thread's)")
         except Exception as e:
@@ -871,6 +935,19 @@ def replay_invalid_reason(rj, case, spec, exp, work, arm):
     reply = rj.get("reply_path")
     if not reply or not os.path.isfile(reply) or os.path.getsize(reply) == 0:
         return "no reply harvested"
+    rtm = spec.get("review_target_mode", "follow")
+    if rj.get("review_target_mode", "follow") != rtm:
+        return f"replay.json review_target_mode is not {rtm}"
+    if rtm == "sets":
+        # The author wake is the live one only when it was launched with the
+        # upstream head the live postmaster would have handed it.
+        up = rj.get("upstream_ref")
+        if not isinstance(up, dict):
+            return "replay.json has no upstream ref record"
+        if up.get("matches_seed") is not True:
+            return "wake was not launched with the seeded upstream head"
+        if up.get("expected_sha") and not (up.get("received") and up.get("received_sha") == up["expected_sha"]):
+            return "wake did not receive the seeded upstream head"
     s = case["session"]
     if s:
         if rj.get("faithful") is not True:

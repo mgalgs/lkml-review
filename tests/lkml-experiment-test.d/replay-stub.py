@@ -85,13 +85,29 @@ project = opt("--project")
 head = subprocess.check_output(["git", "-C", project, "rev-parse", "HEAD"], text=True).strip()
 subprocess.check_call(["git", "-C", project, "update-ref", f"refs/fork-sandbox/review/{tid}/head-1", head])
 os.makedirs(os.path.join(work, "mail", ".postmaster"), exist_ok=True)
+if k8s:
+    # The postmaster's run record names the wake branch, which a k8s wake
+    # fetches back into the project.
+    runs = os.path.join(work, "mail", ".postmaster", "runs")
+    os.makedirs(runs, exist_ok=True)
+    branch = f"sbx-mail-{tid[:8]}-core-1"
+    open(os.path.join(runs, "r1.env"), "w").write(f"AGENT=core\nBRANCH={branch}\nRUN_DIR={run_dir}\n")
+    subprocess.check_call(["git", "-C", project, "branch", "-f", branch, head])
+    if unit in ctlfile("rogue-branch.json", []):
+        open(os.path.join(runs, "r2.env"), "w").write("AGENT=core\nBRANCH=keep-me\n")
+rtm = opt("--review-target-mode") or "follow"
+upstream_ref = {"expected_sha": None, "received": False, "received_sha": None, "launches": 1 if k8s else 0,
+                "local_seat_event": False, "matches_seed": True}
+if rtm == "sets":
+    upstream_ref.update(expected_sha=head, received=mode != "noupstream",
+                        received_sha=head if mode != "noupstream" else None, matches_seed=mode != "noupstream")
 if prev and mode != "nostaged":
     open(os.path.join(work, "postmaster.log"), "w").write(f"pm previous-transcript thread={tid[:8]} agent=core staged=yes\n")
 rj = {"thread": tid, "source_thread": source_tid, "exit_status": 0, "reply_path": reply, "run_dir": run_dir,
       "personas_ref": opt("--personas-ref"), "prepared": False, "model": opt("--model"),
       "faithful": (mode != "unfaithful") if resumed_args else None,
       "resumed": bool(resumed_args and not prev), "cli_version": "9.9.9", "fork_sandbox_commit": "unknown",
-      "upstream_head_seeded": None}
+      "upstream_head_seeded": None, "review_target_mode": rtm, "upstream_ref": upstream_ref}
 json.dump(rj, open(os.path.join(work, "replay.json"), "w"))
 sys.stderr.write("TRANSCRIPT-MARKER-2 printed by a careless stub\n")
 if mode == "exit":
