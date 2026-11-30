@@ -173,6 +173,23 @@ persona and prompt text ran at those live wakes. A persona arm therefore
 measures the new text deployed mid-thread at the cut, not a seat that had it
 from its first wake.
 
+## Upstream-head state
+
+The replay marks every message before the cut as routed, so the postmaster
+never sees their `X-Upstream-Head` headers. A live postmaster would have
+written the thread's upstream-head file when it routed them, and a seat that
+pushes code reads it. So before the wake the replay applies the staged
+postmaster's own `pm_record_upstream_head` to messages `1..cut` in order (the
+cut message included): a non-fleet sender's well-formed header writes
+`$MAIL_ROOT/.postmaster/upstream-head/<thread>.env`, the last accepted one
+wins, a fleet sender's or malformed header is ignored, and a thread with no
+header gets no file. The postmaster's fleet test reads the replay's one-seat
+registry, which would call every other seat a non-fleet sender, so a shim
+answers for it: a sender is a fleet sender when the replayed ref (plus overlay)
+has a persona file of that name. `replay.json` records `upstream_head_seeded`:
+`{headers_seen, ignored, state}`, `state` being the seeded branch, sha and
+message id, or `null` when nothing was seeded.
+
 ## Differences from a live wake
 
 - No grants are seeded, so preview and other granted environments are absent.
@@ -198,3 +215,198 @@ Without a checkout argument, the suite runs the refusal cases and prints a
 SKIP line for postmaster-dependent checks. It replaces the model launcher
 with a stub, while using the real postmaster, fleet resolver, mail store and
 renderer.
+
+## Experiments: `lkml-experiment.py`
+
+One replay says little; a change to a seat's persona or protocol text is
+proven by many. `scripts/lkml-experiment.py` runs a pre-registered
+experiment unattended: N replays per arm per case through `lkml-replay.sh`,
+one blind judge per valid replay, scoring, and a verdict against a bar
+written before the run. It uses only `lkml-replay.sh`'s and `fork-sandbox
+run`'s command lines, both configurable.
+
+### Layout and running it
+
+Everything lives under one root (`--root DIR` or `$LKML_EXPERIMENT_ROOT`):
+
+```
+<root>/runner.yaml       optional runner config
+<root>/queue/*.yaml      one spec per experiment
+<root>/<name>/           spec.json (frozen copy, bar included), state/,
+                         replays/, scores/, keys.json, results.md
+<root>/.judge/<key>/     judge evidence: rubric, defects, review body only
+```
+
+```sh
+scripts/lkml-experiment.py --root ~/experiments validate spec.yaml   # check before queueing
+cp spec.yaml ~/experiments/queue/
+setsid nohup scripts/lkml-experiment.py --root ~/experiments run > ~/experiments/run.log 2>&1 &
+scripts/lkml-experiment.py --root ~/experiments status
+scripts/lkml-experiment.py --root ~/experiments report <name>
+```
+
+`run` is one long-lived process: it works the queue until every experiment
+is settled, writes each `results.md`, runs the on-settle command once per
+experiment, and exits 0. It is not a daemon; detach it yourself. A second
+`run` on the same root refuses (exit 3, a file lock). To resume after a crash,
+a kill or a lost pod, run it again: units with a valid result are never
+re-run, units that were in flight go again. A unit that exhausted its
+retries is `failed` and stays so; to retry it, delete its file under
+`<name>/state/replay/` (and its experiment's `settled.json`).
+
+### Spec
+
+Relative paths resolve against the spec file's directory. Unknown keys and
+duplicate keys are refused. The whole spec is validated before anything
+runs: every file exists, every arm ref resolves in the lkml-review repo
+(`personas_repo` in the runner config), every case's cut is addressed to the
+seat, and `lkml-replay.sh --prepare-only` succeeds once per case and arm (its
+work dirs are deleted). A spec that fails is reported in the run log, left in
+the queue with a `.rejected` file naming the reasons, and never half-run.
+
+```yaml
+name: tenant-key-2026          # experiment dir name
+seat: core
+project: /path/to/project      # local clone replays and judges run against
+reps: 5                        # replays per arm per case (default 5)
+model: opus                    # replay model; k8s runs accept opus, sonnet, fable
+thinking: xhigh
+timeout: 3600                  # seconds per replay (default 3600)
+mode: k8s                      # k8s | host
+k8s:                           # mode k8s only
+  env_file: /path/to/k8s.env
+  seat_image: registry.example/seat:sha-0123abc
+fork_sandbox:                  # optional: checkout lkml-replay.sh uses, and its commit
+  dir: /path/to/fork-sandbox
+  ref: 0123456789abcdef0123456789abcdef01234567
+claude_credentials: /path/to/credentials.json   # optional
+control_arm: current           # the text that ran live
+test_arm: proposed             # the text under test
+arms:                          # label -> persona text, the two ways lkml-replay.sh takes
+  current: {personas_ref: 0123456789abcdef0123456789abcdef01234567}
+  proposed:
+    personas_ref: 0123456789abcdef0123456789abcdef01234567
+    personas_overlay: overlays/proposed        # optional directory of persona files
+cases:
+  - id: esc1
+    kind: escape               # escape: a defect found after sign-off
+    export: threads/series.json
+    cut: 42                    # message that woke the seat
+    attachments_dir: threads/series-attachments
+    defects: defects/esc1.md   # `## <id> ...` per defect: site and failure
+    # review_sha: <40-hex>     # judge checkout; default: the cut message's X-Review-Target
+    session:                   # optional: resume or fresh-wake as in the live wake
+      transcript: sessions/live.jsonl
+      id: 5779939a-cf1e-4e9d-8955-9f1dfb4a002c
+      cut: "2026-01-01T00:00:05Z"
+      live_cli_version: 2.1.100
+      previous_target: 0123456789abcdef0123456789abcdef01234567   # fresh-wake case
+  - id: ctl1
+    kind: control              # control: no defects; measures noise
+    export: threads/other.json
+    cut: 17
+rubric: rubric.md              # see docs/experiment/rubric-example.md
+judge_model: claude-opus-5-5
+# judge_prompt: judge-prompt.md   # default docs/experiment/judge-prompt.md
+bar:                           # optional; all four fields or none
+  test_catch_min: 3            # default ceil(0.6 * reps)
+  control_catch_max: 1         # default floor(0.2 * reps)
+  escape_fraction: 0.5
+  noise_excess_per_5: 1
+# seed: any-string             # shuffle seed, default the name
+# replay_concurrency, judge_concurrency, launch_interval,
+# replay_retries (2), judge_retries (2)   # per-spec overrides
+```
+
+The `session` block maps one-for-one onto `lkml-replay.sh`'s
+`--session-*` and `--live-cli-version` flags. A replay with a session counts
+only if `replay.json` says `faithful: true`; with `previous_target` it also
+needs the postmaster log's staged-transcript event and a wake that did not
+resume. A replay that exited non-zero, or whose record does not say what its
+case requires, is invalid: it is retried (default 2 retries), then marked
+failed with its reason, and never judged or scored. For k8s the launch model
+and the context window the wake reported are recorded per replay.
+
+### The bar
+
+The bar is part of the spec and is copied, with defaults filled in, into the
+experiment's frozen `spec.json` at start, so it cannot drift. Defaults:
+
+- an escape case **proves** when the test arm is scored `caught` in at least
+  ceil(0.6 x reps) reps and the control arm in at most floor(0.2 x reps); a
+  `partly` is not a catch. With several defect ids in one case, every id must
+  meet both thresholds;
+- the change **passes** when it proves on at least `escape_fraction` of its
+  escape cases AND on every control case the test arm's blocking points
+  called not `real` exceed the control arm's by no more than
+  `noise_excess_per_5` per 5 reps (summed over reps);
+- any case/arm cell with fewer valid scored reps than `reps` makes the
+  verdict **INCONCLUSIVE**, with the missing cells named, whatever the rest
+  says.
+
+### Blind judging
+
+Each valid replay gets one `fork-sandbox run --wait` against the project at
+the review sha (`--checkout`), `--no-services`, the judge model pinned. Its
+evidence dir (`<root>/.judge/<key>/`, attached with `--attach-dir`) holds
+exactly `rubric.md`, `defects.md` (a control case's says there is nothing to
+score) and `review.md`, the reply with mail headers stripped. Units get
+opaque keys from a seeded shuffle; the key-to-arm map is
+`<name>/keys.json`, outside every evidence dir; judge branches are
+`sbx-lkml-judge-<key>`; judges launch in the shuffled order. A judge whose
+outbox has no valid `score.json` is retried (default 2), then failed.
+`score.json` must carry `defects` (every defect id with `caught`/`partly`/
+`missed`), `verdict` and `other_blocking` (each point called `real`,
+`plausible` or `wrong`); `docs/experiment/judge-prompt.md` and
+`rubric-example.md` are the generic prompt and rubric to start from.
+
+### Runner config
+
+`<root>/runner.yaml` (all optional):
+
+```yaml
+replay_script: /path/to/lkml-replay.sh   # default: the sibling script
+fork_sandbox_cmd: fork-sandbox
+personas_repo: /path/to/lkml-review      # where arm refs resolve
+work_root: /var/tmp/claude-scratch/lkml-experiment   # replay work dirs
+replay_concurrency: 2
+judge_concurrency: 4
+launch_interval: 60       # minimum seconds between successive replay launches
+quota_gate: /path/to/command   # exit 0 = go; run before EVERY launch
+quota_interval: 300       # seconds between re-checks while paused
+on_settle: /path/to/command    # run once per experiment: <name> <report-path>
+```
+
+`--replay-concurrency` and `--judge-concurrency` override the config; a spec
+can only lower its own share. The launch interval exists because concurrent
+launches share a host-side push slot cap, and a launch that waits too long
+fails. The quota gate is any command: while it exits non-zero the runner
+launches nothing, re-checks every `quota_interval`, and logs one line on
+pausing and one on resuming. With no gate configured there is none. The
+on-settle command runs at most once per experiment, after `results.md` is
+written (a marker is written first, so a crash between the two skips the
+hook rather than repeating it).
+
+After each replay the runner keeps `replay.json`, the wake summary and the
+reply under `<name>/replays/<unit>/`, then deletes the work dir (it holds the
+seeded transcript), the k8s fork run dir, and, for k8s replays, the review
+refs pinned under `refs/fork-sandbox/review/<replay thread>/`. Only that
+thread's refs are touched: the thread id must differ from every source thread
+in the spec and from the record's `source_thread`. A host replay shares its
+source thread's id, so host mode deletes no refs; clean those after the last
+one. Logs, `status` and reports carry metadata only (ids, exit codes,
+counts, paths, costs, verdicts), never message or transcript contents.
+
+### Status and report
+
+`status` prints the runner's state and, per experiment, replays and judges
+done / running / failed / pending, how many units are waiting on the quota
+gate, and the verdict once settled. `report <name>` rewrites
+`<name>/results.md` and prints `VERDICT: PASS|FAIL|INCONCLUSIVE` with the bar's
+arithmetic. The report has the case x arm table of caught / partly / missed
+out of reps, blocking points by call per arm and case, the seat's verdict
+tags, replay validity and failures, and cost and wall time from the wake
+summaries.
+
+Tests: `tests/lkml-experiment-test.sh` (stubs for the replay script and
+`fork-sandbox`; no model, cluster or network).
