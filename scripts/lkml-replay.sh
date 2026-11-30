@@ -10,18 +10,25 @@
 # review target must NOT resume it and must stage it at
 # /thread/previous-transcript.jsonl; a wake that resumes exits 3, one that
 # stages nothing exits 7.
+#
+# --review-target-mode follow|sets states the live seat's `review-target`
+# (default follow). `sets` is the author seat: the staged postmaster hands
+# it the thread's seeded upstream head as `--extra-ref upstream=<sha>` on
+# its k8s launch, and a local `sets` seat gets no such ref, so `sets`
+# requires --k8s. A `sets` wake launched without the seeded upstream head
+# (or with another sha) exits 8 after recording; do not score it.
 set -euo pipefail
 
-usage() { echo 'Usage: lkml-replay.sh --export JSON --cut SEQ --seat NAME --personas-ref SHA --project DIR --model M --thinking T [--personas-overlay DIR] [--no-review-target] [--attachments-dir DIR] [--allow-missing-attachments] [--fork-sandbox DIR] [--fork-sandbox-ref SHA] [--work-dir DIR] [--timeout SECONDS] [--claude-credentials FILE] [--session-transcript FILE --session-id ID --session-cut ISO-8601-UTC --live-cli-version V [--session-previous-target SHA]] [--live-cli-version V] [--k8s --k8s-env FILE --seat-image REF [--allow-unmapped-k8s-model]] [--prepare-only]'; }
+usage() { echo 'Usage: lkml-replay.sh --export JSON --cut SEQ --seat NAME --personas-ref SHA --project DIR --model M --thinking T [--personas-overlay DIR] [--no-review-target] [--review-target-mode follow|sets] [--attachments-dir DIR] [--allow-missing-attachments] [--fork-sandbox DIR] [--fork-sandbox-ref SHA] [--work-dir DIR] [--timeout SECONDS] [--claude-credentials FILE] [--session-transcript FILE --session-id ID --session-cut ISO-8601-UTC --live-cli-version V [--session-previous-target SHA]] [--live-cli-version V] [--k8s --k8s-env FILE --seat-image REF [--allow-unmapped-k8s-model]] [--prepare-only]'; }
 die() { echo "Error: $*" >&2; exit 2; }
 repo=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 export_file='' cut='' seat='' ref='' project='' model='' thinking='' attachments_dir='' personas_overlay='' fork_sandbox='' work='' timeout=3600 allow_missing=0 no_review_target=0
 fork_sandbox_ref='' session_transcript='' session_id='' session_cut='' live_cli_version='' claude_credentials=''
-fresh_from=''
+fresh_from='' review_target_mode=follow
 k8s=0 k8s_env='' seat_image='' prepare_only=0 window_override=0
 while (($#)); do
     case "$1" in
-        --export|--cut|--seat|--personas-ref|--project|--model|--thinking|--attachments-dir|--personas-overlay|--fork-sandbox|--fork-sandbox-ref|--work-dir|--timeout|--session-transcript|--session-id|--session-cut|--session-previous-target|--live-cli-version|--claude-credentials|--k8s-env|--seat-image)
+        --export|--cut|--seat|--personas-ref|--project|--model|--thinking|--attachments-dir|--personas-overlay|--fork-sandbox|--fork-sandbox-ref|--work-dir|--timeout|--session-transcript|--session-id|--session-cut|--session-previous-target|--live-cli-version|--claude-credentials|--k8s-env|--seat-image|--review-target-mode)
             (($# >= 2)) || die "$1 requires a value"
             case "$1" in
                 --export) export_file=$2;; --cut) cut=$2;; --seat) seat=$2;; --personas-ref) ref=$2;; --project) project=$2;;
@@ -34,6 +41,7 @@ while (($#)); do
                 --session-previous-target) fresh_from=$2;;
                 --claude-credentials) claude_credentials=$2;;
                 --k8s-env) k8s_env=$2;; --seat-image) seat_image=$2;;
+                --review-target-mode) review_target_mode=$2;;
             esac
             shift 2;;
         --allow-missing-attachments) allow_missing=1; shift;;
@@ -50,6 +58,14 @@ done
 [[ -n "$thinking" ]] || die '--thinking is required'
 [[ "$cut" =~ ^[1-9][0-9]*$ && "$timeout" =~ ^[1-9][0-9]*$ && "$seat" =~ ^[a-z][a-z0-9-]*$ ]] || die 'invalid cut, timeout or seat'
 [[ -z "$fork_sandbox_ref" || "$fork_sandbox_ref" =~ ^[0-9a-f]{40}$ ]] || die '--fork-sandbox-ref must be a full 40-hex commit'
+[[ "$review_target_mode" == follow || "$review_target_mode" == sets ]] || die "--review-target-mode takes follow or sets, not '$review_target_mode'"
+# The staged postmaster passes the upstream head only on a k8s launch; a
+# local `sets` seat on a thread with an upstream-head file gets nothing (its
+# upstream-head-local-seat event), and no prior-head refs either. So a host
+# replay of a `sets` seat would run a different wake from the live one.
+if [[ "$review_target_mode" == sets ]] && ((!k8s)); then
+    die '--review-target-mode sets requires --k8s: the postmaster hands a local sets seat no upstream ref, so a host replay cannot reproduce the live wake'
+fi
 if ((k8s)); then
     [[ -f "$k8s_env" && -n "$seat_image" ]] || die '--k8s requires --k8s-env FILE and --seat-image REF'
     [[ "$seat_image" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$ ]] || die 'invalid --seat-image reference'
@@ -210,11 +226,11 @@ meta={'thread':tid,'source_thread':source_tid,'cut':cut,'cut_message_id':trigger
 print(f'Replay thread: {tid} (source {source_tid})',file=sys.stderr)
 PY
 replay_tid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["thread"])' "$work/seed.json")
-python3 - "$work" "$seat" "$model" "$thinking" "$k8s" <<'PY'
+python3 - "$work" "$seat" "$model" "$thinking" "$k8s" "$review_target_mode" <<'PY'
 import json, pathlib, sys
-root=pathlib.Path(sys.argv[1]); seat,model,thinking,k8s=sys.argv[2:]
+root=pathlib.Path(sys.argv[1]); seat,model,thinking,k8s,mode=sys.argv[2:]
 meta=json.loads((root/'seed.json').read_text())
-agents={seat:{'backend':'k8s' if k8s=='1' else 'local','model':model,'thinking':thinking,'review-target':'follow'}}
+agents={seat:{'backend':'k8s' if k8s=='1' else 'local','model':model,'thinking':thinking,'review-target':mode}}
 with (root/'config'/'fleet.yaml').open('w') as f:
     f.write('agents:\n')
     for name,fields in agents.items():
@@ -324,12 +340,14 @@ start=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 status=1 reply='' run_dir='' stopped_runs=() stop_failures=() faithful='null' drop_metadata=''
 # shellcheck disable=SC2329 # EXIT trap invokes this function.
 record() {
+    # Before the seed exists there is nothing to compare a launch with.
+    [[ ! -f "$work/upstream-head-seed.json" ]] || check_upstream > /dev/null 2>&1 || true
     REPLAY_STATUS=$status REPLAY_REPLY=$reply REPLAY_RUN_DIR=$run_dir REPLAY_START=$start \
     REPLAY_EXPORT=$export_file REPLAY_SEAT=$seat REPLAY_REF=$ref REPLAY_MODEL=$model \
     REPLAY_THINKING=$thinking REPLAY_FORK_REF=$fork_ref REPLAY_OVERLAY=$personas_overlay \
     REPLAY_LAUNCHER=$FORK_SANDBOX_POSTMASTER_LAUNCHER REPLAY_LIVE_CLI=$live_cli_version \
     REPLAY_CREDENTIALS=$claude_credentials REPLAY_FAITHFUL=$faithful REPLAY_DROP=$drop_metadata \
-    REPLAY_K8S_ENV=$k8s_env REPLAY_IMAGE=$seat_image REPLAY_PREPARED=$prepare_only REPLAY_WINDOW_OVERRIDE=$window_override \
+    REPLAY_RT_MODE=$review_target_mode REPLAY_K8S_ENV=$k8s_env REPLAY_IMAGE=$seat_image REPLAY_PREPARED=$prepare_only REPLAY_WINDOW_OVERRIDE=$window_override \
     REPLAY_STOPPED="$(printf '%s\n' "${stopped_runs[@]}")" \
     REPLAY_STOP_FAILURES="$(printf '%s\n' "${stop_failures[@]}")" \
     REPLAY_OVERLAY_FILES="$(printf '%s\n' "${overlay_files[@]}")" python3 - "$work" <<'PY'
@@ -362,6 +380,12 @@ if records:
         data[key+'_sha256']=hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 uh_file=root/'upstream-head-seed.json'
 data['upstream_head_seeded']=json.loads(uh_file.read_text()) if uh_file.is_file() else None
+data['review_target_mode']=os.environ['REPLAY_RT_MODE']
+up_file=root/'upstream-check.json'
+data['upstream_ref']=json.loads(up_file.read_text()) if up_file.is_file() else None
+if data['upstream_head_seeded'] and data['upstream_head_seeded'].get('state') and data['upstream_ref'] and data['review_target_mode']=='sets':
+    up=data['upstream_ref']
+    data['upstream_head_seeded']['consumed_by_wake']=bool(up['received'] and up['matches_seed'])
 seed_file=root/'session-seed.json'; check_file=root/'session-check.json'
 data.update(json.loads(seed_file.read_text()) if seed_file.is_file() else {'session_transcript':None})
 check=json.loads(check_file.read_text()) if check_file.is_file() else {}
@@ -417,6 +441,36 @@ if live and version != live:
     print(f'Warning: replay ran claude {version or "unknown"}; the live wake ran {live}', file=sys.stderr)
 (root / 'session-check.json').write_text(json.dumps(check))
 print('1' if check['resumed'] else '0')
+PY
+}
+# What upstream ref the wake was launched with, read from the launch the
+# staged postmaster wrote (each k8s wake dir's fs-argv: the launcher, then
+# its arguments) and its postmaster.log, against the seeded upstream-head
+# file. Prints 1 when the launch matches the seed (the seeded sha received
+# once, or no seed and no ref), else 0. Metadata only.
+check_upstream() {
+    python3 - "$work" "$replay_tid" "$seat" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1]); tid, seat = sys.argv[2:]
+state = root / 'mail' / '.postmaster' / 'upstream-head' / f'{tid}.env'
+expected = None
+if state.is_file():
+    expected = dict(l.split('=', 1) for l in state.read_text().splitlines() if '=' in l).get('SHA') or None
+launches = sorted((root / 'runs').glob('pm-k8s-wake.*/fs-argv'))
+received = []
+for path in launches:
+    argv = [a.decode(errors='replace') for a in path.read_bytes().split(b'\0')]
+    received += [argv[i + 1].split('=', 1)[1] for i in range(len(argv) - 1)
+                 if argv[i] == '--extra-ref' and argv[i + 1].startswith('upstream=')]
+log = root / 'postmaster.log'
+local_event = f'pm upstream-head-local-seat thread={tid[:8]} agent={seat}'
+local = log.is_file() and any(l.rstrip('\n') == local_event for l in log.open(errors='replace'))
+sha = received[0] if len(received) == 1 else None
+check = {'expected_sha': expected, 'received': bool(received), 'received_sha': sha,
+         'launches': len(launches), 'local_seat_event': local,
+         'matches_seed': len(received) <= 1 and sha == expected}
+(root / 'upstream-check.json').write_text(json.dumps(check))
+print('1' if check['matches_seed'] else '0')
 PY
 }
 check_faithfulness() {
@@ -520,9 +574,9 @@ chmod +x "$work/fleet-shim.sh"
     done < "$work/upstream-head-messages.tsv"
     exit 0
 ) > "$work/upstream-head-seed.log" 2>&1 || die "could not source the staged postmaster; see $work/upstream-head-seed.log"
-python3 - "$work" "$replay_tid" <<'PY'
+python3 - "$work" "$replay_tid" "$review_target_mode" <<'PY'
 import json, pathlib, sys
-root = pathlib.Path(sys.argv[1]); tid = sys.argv[2]
+root = pathlib.Path(sys.argv[1]); tid = sys.argv[2]; mode = sys.argv[3]
 state = root / 'mail' / '.postmaster' / 'upstream-head' / f'{tid}.env'
 log = (root / 'upstream-head-seed.log').read_text().splitlines()
 seen = len((root / 'upstream-head-messages.tsv').read_text().splitlines())
@@ -530,13 +584,14 @@ seeded = None
 if state.is_file():
     seeded = dict(l.split('=', 1) for l in state.read_text().splitlines() if '=' in l)
     seeded.pop('SET_AT', None)
-# The replay registers its seat as review-target `follow`, and the staged
-# postmaster reads this file only for a `sets` seat (the --extra-ref upstream
-# hand-off and the version harvest) or to re-freeze an orphaned target, which
-# never happens when the review sha is in the project. So the wake does not
-# consume the seed; say so, rather than let `state` read as fidelity.
+# The staged postmaster reads this file only for a `sets` seat (the
+# --extra-ref upstream hand-off and the version harvest) or to re-freeze an
+# orphaned target, which never happens when the review sha is in the
+# project. So a `follow` wake does not consume the seed; say so, rather than
+# let `state` read as fidelity. For `sets` the wake's launch decides, and
+# the record fills it in from upstream-check.json.
 info = {'headers_seen': seen, 'ignored': sum(1 for l in log if l.startswith('pm upstream-head-ignored')), 'state': seeded,
-        'review_target': 'follow', 'consumed_by_wake': False}
+        'review_target': mode, 'consumed_by_wake': False if mode == 'follow' else None}
 (root / 'upstream-head-seed.json').write_text(json.dumps(info))
 PY
 if ((prepare_only)); then
@@ -566,8 +621,16 @@ while (( SECONDS < deadline )); do
         reply=${replies[-1]}
         grep -q "^From: @$seat$" "$reply" || die 'reply came from another seat'
         resumed=$(check_session) || die 'could not read the wake events'
+        upstream_ok=$(check_upstream) || die 'could not read the wake launch'
         status=0
         echo "$reply"
+        # Checked first: a sets wake without the seeded upstream head is a
+        # different wake, whatever its session did.
+        if [[ "$review_target_mode" == sets && "$upstream_ok" != 1 ]]; then
+            faithful=false
+            echo 'Error: the sets wake was not launched with the seeded upstream head; do not score this run' >&2
+            exit 8
+        fi
         if [[ -n "$fresh_from" ]]; then
             faithful=false
             if [[ "$resumed" == 1 ]]; then

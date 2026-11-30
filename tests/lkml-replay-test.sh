@@ -160,6 +160,11 @@ python3 - "$tmp/thread.json" <<'PY'
 import json,sys
 p=sys.argv[1];d=json.load(open(p));d['messages'][1]['attachments']=[];json.dump(d,open(p,'w'))
 PY
+label='invalid review-target mode refused'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --review-target-mode lead --work-dir "$tmp/rt-bad"
+label='invalid review-target mode refusal names the values'; check grep -q 'takes follow or sets' "$tmp/refuse.out"
+label='host sets replay refused'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --review-target-mode sets --work-dir "$tmp/rt-host"
+label='host sets refusal says why'; check grep -q 'sets requires --k8s' "$tmp/refuse.out"
+label='host sets refusal wrote nothing'; check test ! -e "$tmp/rt-host"
 label='short fork-sandbox ref refused'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --fork-sandbox-ref abc123 --work-dir "$tmp/fs-short"
 label='short fork-sandbox ref refusal says why'; check grep -q '40-hex' "$tmp/refuse.out"
 # A staged fork-sandbox copy has no .git; prepare-only needs only the postmaster's path.
@@ -743,9 +748,11 @@ assert d['state']['SHA']==sys.argv[2] and d['state']['BRANCH']=='main' and d['he
 PY
     label='upstream-head: replay.json says a follow seat does not consume the seed'; check python3 - "$tmp/uh-accepted/replay.json" <<'PY'
 import json,sys
-d=json.load(open(sys.argv[1]))['upstream_head_seeded']
+r=json.load(open(sys.argv[1])); d=r['upstream_head_seeded']
 assert d['review_target']=='follow' and d['consumed_by_wake'] is False, d
+assert r['review_target_mode']=='follow'
 PY
+    label='upstream-head: a follow seat is registered as follow'; check grep -qx '    review-target: follow' "$tmp/uh-accepted/config/fleet.yaml"
     mkuh fleet "1:author:main $uh_a"
     label='upstream-head: a fleet sender seeds nothing'; check uh_run fleet
     label='upstream-head: no file for a fleet sender'; check test ! -e "$(uh_file fleet)"
@@ -775,6 +782,71 @@ PY
     mkuh late "4:operator:main $uh_a"
     label='upstream-head: a header after the cut is not seeded'; check uh_run late
     label='upstream-head: no file for a post-cut header'; check test ! -e "$(uh_file late)"
+
+    # review-target mode sets (the author seat), k8s only. The upstream head
+    # is a commit the project holds, as the live fetch gate requires.
+    sets_run() { # name export [fork-sandbox]
+        FORK_SANDBOX_POSTMASTER_K8S_WAKE_SCRIPT="$tmp/k8s-wake" FORK_SANDBOX_POSTMASTER_K8S_DETACH=inline \
+            "$script" --export "$tmp/uh-$2.json" --cut 3 --seat core --project "$repo" --model opus --thinking high \
+            --personas-ref "$new_ref" --fork-sandbox "${3:-$fs}" --review-target-mode sets \
+            --k8s --k8s-env "$tmp/k8s.env" --seat-image registry.example/seat:sha-ab12 \
+            --work-dir "$tmp/sets-$1" > "$tmp/sets-$1.out" 2> "$tmp/sets-$1.err"
+    }
+    mkuh sets "1:operator:main $sha"
+    sets_run seeded sets
+    rc=$?
+    if ((rc)); then cat "$tmp/sets-seeded.err" >&2; fi
+    label='sets: k8s replay succeeds'; check test "$rc" -eq 0
+    label='sets: the seat is registered as sets'; check grep -qx '    review-target: sets' "$tmp/sets-seeded/config/fleet.yaml"
+    label='sets: the wake is launched with the seeded upstream head'; check python3 - "$tmp/sets-seeded" "$sha" <<'PY'
+import pathlib,sys
+root=pathlib.Path(sys.argv[1])
+argv=next(root.glob('runs/pm-k8s-wake.*/fs-argv')).read_bytes().split(b'\0')
+refs=[argv[i+1].decode() for i in range(len(argv)-1) if argv[i]==b'--extra-ref']
+assert ('upstream='+sys.argv[2]) in refs, refs
+PY
+    label='sets: replay.json records the received upstream head'; check python3 - "$tmp/sets-seeded/replay.json" "$sha" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1])); up=d['upstream_ref']
+assert d['exit_status']==0 and d['review_target_mode']=='sets'
+assert up['expected_sha']==sys.argv[2] and up['received'] is True and up['received_sha']==sys.argv[2]
+assert up['matches_seed'] is True and up['launches']==1 and up['local_seat_event'] is False
+assert d['upstream_head_seeded']['review_target']=='sets' and d['upstream_head_seeded']['consumed_by_wake'] is True
+assert d['faithful'] is not False
+PY
+    label='sets: the reply is harvested as the sets seat'; check grep -q '^X-Version: 2$' "$(tail -1 "$tmp/sets-seeded.out")"
+    mkuh setsnone
+    sets_run none setsnone
+    rc=$?
+    label='sets: no upstream head before the cut still replays'; check test "$rc" -eq 0
+    label='sets: no upstream head, no upstream ref, as the postmaster does'; check python3 - "$tmp/sets-none" <<'PY'
+import json,pathlib,sys
+root=pathlib.Path(sys.argv[1]); d=json.loads((root/'replay.json').read_text()); up=d['upstream_ref']
+argv=next(root.glob('runs/pm-k8s-wake.*/fs-argv')).read_bytes().split(b'\0')
+assert not any(a.startswith(b'upstream=') for a in argv)
+assert up['expected_sha'] is None and up['received'] is False and up['received_sha'] is None and up['matches_seed'] is True
+assert d['upstream_head_seeded']['state'] is None and d['upstream_head_seeded']['consumed_by_wake'] is None
+PY
+    # A staged postmaster that does not hand the sets seat its upstream ref.
+    mkdir -p "$tmp/no-upstream-fs/scripts"
+    for f in "$fs/"*; do [[ "$f" == "$fs/scripts" ]] || ln -s "$f" "$tmp/no-upstream-fs/"; done
+    for f in "$fs/scripts/"*; do ln -s "$f" "$tmp/no-upstream-fs/scripts/"; done
+    rm "$tmp/no-upstream-fs/scripts/fork-sandbox-postmaster.sh"
+    # shellcheck disable=SC2016 # a literal pattern, not an expansion.
+    sed '/spawn_args+=(--extra-ref "upstream=\$uh_sha")/d' "$fs/scripts/fork-sandbox-postmaster.sh" > "$tmp/no-upstream-fs/scripts/fork-sandbox-postmaster.sh"
+    chmod +x "$tmp/no-upstream-fs/scripts/fork-sandbox-postmaster.sh"
+    label='sets: the stand-in postmaster really drops the ref'; if grep -q 'extra-ref "upstream=' "$tmp/no-upstream-fs/scripts/fork-sandbox-postmaster.sh"; then no "$label"; else ok "$label"; fi
+    sets_run missing sets "$tmp/no-upstream-fs"
+    rc=$?
+    label='sets: a wake without the seeded upstream head exits 8'; check test "$rc" -eq 8
+    label='sets: it says not to score it'; check grep -q 'not launched with the seeded upstream head; do not score' "$tmp/sets-missing.err"
+    label='sets: it records faithful false and what was received'; check python3 - "$tmp/sets-missing/replay.json" "$sha" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1])); up=d['upstream_ref']
+assert d['exit_status']==8 and d['faithful'] is False and d['reply_path']
+assert up['expected_sha']==sys.argv[2] and up['received'] is False and up['matches_seed'] is False
+assert d['upstream_head_seeded']['consumed_by_wake'] is False
+PY
 fi
 printf '%s ok / %s fail\n' "$pass" "$fail"
 ((fail==0))
