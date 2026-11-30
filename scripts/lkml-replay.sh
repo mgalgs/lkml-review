@@ -360,6 +360,8 @@ if records:
                      ('thread_snapshot',root/'mail'/'.postmaster'/'wake-threads'/rid/'thread.txt')]:
         data[key+'_path']=str(path) if path.is_file() else None
         data[key+'_sha256']=hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+uh_file=root/'upstream-head-seed.json'
+data['upstream_head_seeded']=json.loads(uh_file.read_text()) if uh_file.is_file() else None
 seed_file=root/'session-seed.json'; check_file=root/'session-check.json'
 data.update(json.loads(seed_file.read_text()) if seed_file.is_file() else {'session_transcript':None})
 check=json.loads(check_file.read_text()) if check_file.is_file() else {}
@@ -484,6 +486,53 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
+# Seed the upstream-head state a live postmaster wrote when it routed the
+# pre-cut messages (the replay marks them routed, so it never sees their
+# X-Upstream-Head headers). The staged postmaster's own pm_record_upstream_head
+# decides, so its acceptance rules are not copied here. Its fleet test reads the
+# replay's one-seat registry, which would call every other seat a non-fleet
+# sender; the shim answers for the persona names at the ref instead.
+python3 - "$export_file" "$cut" "$work" <<'PY' || die 'could not read upstream-head headers'
+import json, pathlib, sys
+source, cut, work = sys.argv[1:]; cut = int(cut)
+rows = []
+for m in json.load(open(source))['messages'][:cut]:
+    headers = dict(m['headers'])
+    if 'X-Upstream-Head' in headers:
+        sender = (headers.get('From') or m['from']).lstrip('@')
+        rows.append('\t'.join([m['id'], sender, headers['X-Upstream-Head']]))
+pathlib.Path(work, 'upstream-head-messages.tsv').write_text(''.join(r + '\n' for r in rows))
+PY
+cat > "$work/fleet-shim.sh" <<'SH'
+#!/usr/bin/env bash
+# resolve NAME: succeed for a persona the replayed ref defines.
+[[ "${1-}" == resolve && "${2-}" =~ ^[a-z][a-z0-9-]*$ && -f "$(dirname "$0")/text/fleet/personas/$2.md" ]]
+SH
+chmod +x "$work/fleet-shim.sh"
+(
+    # shellcheck disable=SC1090,SC1091
+    source "$fork_sandbox/scripts/fork-sandbox-postmaster.sh" || exit 1
+    set +e
+    # shellcheck disable=SC2034 # read by pm_record_upstream_head.
+    FLEET="$work/fleet-shim.sh" PM_EVENTS_ENABLED=1
+    while IFS=$'\t' read -r mid sender value; do
+        pm_record_upstream_head "$replay_tid" "$mid" "$sender" "$value" ''
+    done < "$work/upstream-head-messages.tsv"
+    exit 0
+) > "$work/upstream-head-seed.log" 2>&1 || die "could not source the staged postmaster; see $work/upstream-head-seed.log"
+python3 - "$work" "$replay_tid" <<'PY'
+import json, pathlib, sys
+root = pathlib.Path(sys.argv[1]); tid = sys.argv[2]
+state = root / 'mail' / '.postmaster' / 'upstream-head' / f'{tid}.env'
+log = (root / 'upstream-head-seed.log').read_text().splitlines()
+seen = len((root / 'upstream-head-messages.tsv').read_text().splitlines())
+seeded = None
+if state.is_file():
+    seeded = dict(l.split('=', 1) for l in state.read_text().splitlines() if '=' in l)
+    seeded.pop('SET_AT', None)
+info = {'headers_seen': seen, 'ignored': sum(1 for l in log if l.startswith('pm upstream-head-ignored')), 'state': seeded}
+(root / 'upstream-head-seed.json').write_text(json.dumps(info))
+PY
 if ((prepare_only)); then
     status=0
     record

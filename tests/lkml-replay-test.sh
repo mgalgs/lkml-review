@@ -710,5 +710,66 @@ PY
     label='attached reply harvested'; check grep -q 'Stub reply' "$attached_out"
     label='allow-missing reply harvested'; check grep -q 'Stub reply' "$allow_out"
 fi
+if [[ -n "${1:-}" ]]; then
+    # Upstream-head seeding: the postmaster's own acceptance rules, applied to
+    # messages 1..cut in order. `author` is a persona at the ref (a fleet
+    # sender); `operator` is not.
+    uh_a=$(printf 'a%.0s' {1..40}) uh_b=$(printf 'b%.0s' {1..40}) uh_c=$(printf 'c%.0s' {1..40})
+    mkuh() { # name seq:from:value...
+        local name=$1; shift
+        python3 - "$tmp/thread.json" "$tmp/uh-$name.json" "$@" <<'PY'
+import json,sys
+src,dest,*specs=sys.argv[1:]
+d=json.load(open(src))
+for m in d['messages']: m['attachments']=[]
+for spec in specs:
+    seq,frm,value=spec.split(':',2)
+    m=d['messages'][int(seq)-1]
+    m['from']='@'+frm
+    m['headers']=[[k,'@'+frm if k=='From' else v] for k,v in m['headers']]+[['X-Upstream-Head',value]]
+json.dump(d,open(dest,'w'))
+PY
+    }
+    uh_run() { "$script" --export "$tmp/uh-$1.json" --cut 3 --seat core --project "$repo" --model opus --thinking high --personas-ref "$new_ref" --fork-sandbox "$fs" --work-dir "$tmp/uh-$1" --prepare-only > /dev/null 2>&1; }
+    uh_file() { printf '%s/uh-%s/mail/.postmaster/upstream-head/00000000-0000-4000-8000-000000000001.env' "$tmp" "$1"; }
+    mkuh accepted "1:operator:main $uh_a"
+    label='upstream-head: accepted sender seeds the file'; check uh_run accepted
+    label='upstream-head: file carries branch and sha'; check grep -qx "SHA=$uh_a" "$(uh_file accepted)"
+    label='upstream-head: file names the message'; check grep -qx 'MSGID=00000000-0000-4000-8000-000000000001' "$(uh_file accepted)"
+    label='upstream-head: replay.json records the seed'; check python3 - "$tmp/uh-accepted/replay.json" "$uh_a" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))['upstream_head_seeded']
+assert d['state']['SHA']==sys.argv[2] and d['state']['BRANCH']=='main' and d['headers_seen']==1
+PY
+    mkuh fleet "1:author:main $uh_a"
+    label='upstream-head: a fleet sender seeds nothing'; check uh_run fleet
+    label='upstream-head: no file for a fleet sender'; check test ! -e "$(uh_file fleet)"
+    label='upstream-head: fleet header counted as ignored'; check python3 - "$tmp/uh-fleet/replay.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))['upstream_head_seeded']
+assert d['state'] is None and d['ignored']==1 and d['headers_seen']==1
+PY
+    mkuh last "1:operator:main $uh_a" "2:author:main $uh_c" "3:operator:topic $uh_b"
+    label='upstream-head: last accepted wins'; check uh_run last
+    label='upstream-head: later accepted replaces earlier'; check grep -qx "SHA=$uh_b" "$(uh_file last)"
+    label='upstream-head: the fleet header between did not win'; check grep -qx 'BRANCH=topic' "$(uh_file last)"
+    mkuh bad "1:operator:main $uh_a" "2:operator:not-a-sha"
+    label='upstream-head: a malformed later header does not displace'; check uh_run bad
+    label='upstream-head: earlier accepted value kept'; check grep -qx "SHA=$uh_a" "$(uh_file bad)"
+    mkuh cutmsg "3:operator:main $uh_b"
+    label='upstream-head: the cut message is included'; check uh_run cutmsg
+    label='upstream-head: cut message header seeds'; check grep -qx "SHA=$uh_b" "$(uh_file cutmsg)"
+    mkuh none
+    "$script" --export "$tmp/uh-none.json" --cut 3 --seat core --project "$repo" --model opus --thinking high --personas-ref "$new_ref" --fork-sandbox "$fs" --work-dir "$tmp/uh-none" --prepare-only > /dev/null 2>&1
+    label='upstream-head: no file without a header'; check test ! -e "$(uh_file none)"
+    label='upstream-head: nothing-seeded is recorded'; check python3 - "$tmp/uh-none/replay.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))['upstream_head_seeded']
+assert d['state'] is None and d['headers_seen']==0
+PY
+    mkuh late "4:operator:main $uh_a"
+    label='upstream-head: a header after the cut is not seeded'; check uh_run late
+    label='upstream-head: no file for a post-cut header'; check test ! -e "$(uh_file late)"
+fi
 printf '%s ok / %s fail\n' "$pass" "$fail"
 ((fail==0))
