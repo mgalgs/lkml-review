@@ -297,7 +297,7 @@ cases:
     # review_sha: <40-hex>     # judge checkout; default: the cut message's X-Review-Target
     session:                   # optional: resume or fresh-wake as in the live wake
       transcript: sessions/live.jsonl
-      id: 5779939a-cf1e-4e9d-8955-9f1dfb4a002c
+      id: 0123abcd-0000-4000-8000-000000000001
       cut: "2026-01-01T00:00:05Z"
       live_cli_version: 2.1.100
       previous_target: 0123456789abcdef0123456789abcdef01234567   # fresh-wake case
