@@ -42,6 +42,7 @@ json.dump({'thread': tid, 'messages': msgs}, open(path, 'w'))
 PY
 printf '# Defects\n\n## D1 tenant-key\nSite: cache_key. Failure: key omits the tenant.\n' > "$tmp/defects.md"
 printf '# Rubric\n\nScore caught, partly or missed.\n' > "$tmp/rubric.md"
+printf '# Thread at the cut\n\nsynthetic discussion\n' > "$tmp/context.md"
 printf '{"timestamp":"2026-01-01T00:00:01Z","message":"TRANSCRIPT-MARKER-0"}\n' > "$tmp/session.jsonl"
 printf 'K8S_NAMESPACE=fixture\n' > "$tmp/k8s.env"
 mkdir "$tmp/overlay"; printf 'persona\n' > "$tmp/overlay/core.md"
@@ -134,6 +135,7 @@ label='validate refuses an unknown key'; check bad key '/^seed:/a surprise: 1' "
 label='validate refuses a duplicate key'; check bad dup '/^seed:/a seat: core' 'duplicate key'
 label='validate refuses an unknown review_target_mode'; check bad rtm '/^seed:/a review_target_mode: lead' 'review_target_mode: must be follow or sets'
 label='validate refuses review_target_mode sets on the host'; check bad rtmhost '/^seed:/a review_target_mode: sets' 'review_target_mode: sets needs mode k8s'
+label='validate refuses a missing context file'; check bad context "s|defects: $tmp/defects.md}|defects: $tmp/defects.md, context: $tmp/no-context.md}|" 'context: file does not exist'
 label='validate refuses equal control and test arms'; check bad arms "s/^test_arm: .*/test_arm: $ARM_C/" 'must differ'
 cp "$R/bad-cut.yaml" "$R/queue/bad.yaml"; cp "$R/good.yaml" "$R/queue/good.yaml"
 sed -i 's/^name: valid/name: valid-two/' "$R/queue/good.yaml"
@@ -307,6 +309,37 @@ assert st['status'] == 'done' and st['result']['valid'] and st['result']['attemp
 assert any('seeded upstream head' in str(x) for x in st.get('reasons', [])), st
 PY
 label='S: the replay branches are gone'; check bash -c "[[ -z \$(git -C '$project' for-each-ref --format='%(refname:short)' refs/heads/ | grep '^sbx-mail-' | grep -v '^sbx-mail-${src_tid:0:8}-') ]]"
+
+# ---- scenario X: a case's context reaches its judges, and only its own ----
+world x
+mkspec "$R/queue/x.yaml" exp-context host 2
+sed -i "s|defects: $tmp/defects.md}|defects: $tmp/defects.md, context: $tmp/context.md}|" "$R/queue/x.yaml"
+setoutcomes '["missed","missed"]' '["caught","caught"]'
+runit run > "$R/run.out" 2>&1; rc=$?
+label='X: run exits 0'; check test "$rc" -eq 0
+label="X: the context case's judges, both arms, got context.md with the file's bytes"; check python3 -I - "$R/exp-context/keys.json" "$CTL/judge.log" "$tmp/context.md" "$ARM_C" "$ARM_T" <<'PY'
+import hashlib, json, sys
+keys = json.load(open(sys.argv[1])); want = hashlib.sha256(open(sys.argv[3], 'rb').read()).hexdigest()
+rows = [json.loads(l) for l in open(sys.argv[2])]
+arms = set()
+for r in rows:
+    case, arm, _ = keys[r['branch'].split('-')[-1]]['unit'].split('.')
+    if case == 'esc1':
+        assert r['ctx'] == want and r['ev_files'] == ['context.md', 'defects.md', 'review.md', 'rubric.md'], r
+        arms.add(arm)
+assert arms == set(sys.argv[4:]), arms
+PY
+label='X: a case without context keeps the three-file evidence'; check python3 -I - "$R/exp-context/keys.json" "$CTL/judge.log" <<'PY'
+import json, sys
+keys = json.load(open(sys.argv[1]))
+rows = [r for r in (json.loads(l) for l in open(sys.argv[2])) if keys[r['branch'].split('-')[-1]]['unit'].startswith('ctl1.')]
+assert len(rows) == 4 and all(r['ctx'] is None and r['ev_files'] == ['defects.md', 'review.md', 'rubric.md'] for r in rows), rows
+PY
+label='X: spec.json records the context path'; check python3 -I - "$R/exp-context/spec.json" "$tmp/context.md" <<'PY'
+import json, sys
+cases = {c['id']: c for c in json.load(open(sys.argv[1]))['cases']}
+assert cases['esc1']['context'] == sys.argv[2] and cases['ctl1']['context'] is None
+PY
 
 # ---- scenario E: kill the runner mid-way, restart -----------------------
 world e

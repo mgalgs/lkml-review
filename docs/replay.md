@@ -362,6 +362,8 @@ cases:
     cut: 42                    # message that woke the seat
     attachments_dir: threads/series-attachments
     defects: defects/esc1.md   # `## <id> ...` per defect: site and failure
+    context: threads/esc1-at-cut.md   # optional, any case: the thread as it stood at the cut;
+                               # the judge gets it as context.md, read-only, never scored
     # review_sha: <40-hex>     # judge checkout; default: the cut message's X-Review-Target
     session:                   # optional: resume or fresh-wake as in the live wake
       transcript: sessions/live.jsonl
@@ -422,7 +424,10 @@ Each valid replay gets one `fork-sandbox run --wait` against the project at
 the review sha (`--checkout`), `--no-services`, the judge model pinned. Its
 evidence dir (`<work_root>/judge/<key>/`, attached with `--attach-dir`) holds
 exactly `rubric.md`, `defects.md` (a control case's says there is nothing to
-score) and `review.md`, the reply with mail headers stripped. Units get
+score) and `review.md`, the reply with mail headers stripped, plus
+`context.md` when the case gives `context` (the same bytes for every arm's
+judge; the prompt has the judge check the review's claims about the thread
+against it and never score text found only there). Units get
 opaque keys from a seeded shuffle; the key-to-arm map is
 `<name>/keys.json`, outside every evidence dir; judge branches are
 `sbx-lkml-judge-<key>`; judges launch in the shuffled order. A judge whose

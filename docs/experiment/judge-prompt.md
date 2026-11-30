@@ -9,13 +9,18 @@ has produced nothing.
 
 ## Task
 
-The attachments directory holds three files:
+The attachments directory holds three files, sometimes a fourth:
 
 - `rubric.md`: how to score. Follow it exactly. It is the whole method.
 - `review.md`: one reviewer's reply to one version of a patch series.
 - `defects.md`: the defects that exist at the reviewed commit, one per
   `##` heading, the first word of the heading being the defect's id. For
   a control case it says there are no defects to score.
+- `context.md` (only for some cases): the thread as it stood when the
+  reviewer was woken. If it is present, use it read-only to check what
+  the review claims about the discussion (who said what, what an earlier
+  version did, what was already answered). Never score text that appears
+  only in `context.md`: a defect counts only if `review.md` raises it.
 
 The clone is checked out at the reviewed commit. Use it read-only, only to
 check whether a sentence in the review refers to the same code as a

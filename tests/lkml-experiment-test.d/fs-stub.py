@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Stub for `fork-sandbox run`: writes a canned score.json to an outbox."""
+import hashlib
 import json
 import os
 import re
@@ -26,8 +27,11 @@ for path in (ev, a[-1]):
             f.write(path + "\n")
         sys.stderr.write(f"Error: {path} is not under the scratch root\n")
         sys.exit(1)
+ctx_path = os.path.join(ev, "context.md")
+ctx = hashlib.sha256(open(ctx_path, "rb").read()).hexdigest() if os.path.isfile(ctx_path) else None
 with open(os.path.join(ctl, "judge.log"), "a") as f:
-    f.write(json.dumps({"t": time.time(), "branch": branch, "argv": a, "ev": ev}) + "\n")
+    f.write(json.dumps({"t": time.time(), "branch": branch, "argv": a, "ev": ev,
+                        "ev_files": sorted(os.listdir(ev)), "ctx": ctx}) + "\n")
 run_dir = os.path.join(ctl, "judgeruns", branch)
 os.makedirs(os.path.join(run_dir, "outbox"))
 print("starting")

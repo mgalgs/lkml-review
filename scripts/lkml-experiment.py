@@ -276,7 +276,7 @@ SPEC_KEYS = ("name", "seat", "project", "reps", "model", "thinking", "timeout",
              "judge_concurrency", "launch_interval", "replay_retries",
              "judge_retries", "allow_unmapped_k8s_model", "review_target_mode")
 CASE_KEYS = ("id", "kind", "export", "cut", "attachments_dir",
-             "allow_missing_attachments", "defects", "review_sha", "session")
+             "allow_missing_attachments", "defects", "review_sha", "session", "context")
 SESSION_KEYS = ("transcript", "id", "cut", "live_cli_version", "previous_target")
 
 
@@ -484,6 +484,10 @@ def validate_spec(spec_path, cfg, deep=True):
         case["cut"] = cut
         if c.get("attachments_dir"):
             case["attachments_dir"] = path_of(c["attachments_dir"], f"{where}.attachments_dir", "dir")
+        # The thread as it stood at the cut, for the judge to check the
+        # review's claims about the discussion against. Per case, so every
+        # arm's judge reads the same bytes.
+        case["context"] = path_of(c["context"], f"{where}.context") if c.get("context") is not None else None
         if kind == "escape":
             case["defects"] = path_of(c.get("defects"), f"{where}.defects")
             if case["defects"]:
@@ -547,7 +551,7 @@ def validate_spec(spec_path, cfg, deep=True):
         errors.append("cases: the bar needs at least one escape case")
 
     # leak check: no arm's personas ref in anything the judge reads
-    for path in [spec["rubric"]] + [c["defects"] for c in spec["cases"] if c["defects"]]:
+    for path in [spec["rubric"]] + [c[k] for c in spec["cases"] for k in ("defects", "context") if c.get(k)]:
         if path:
             text = open(path, encoding="utf-8", errors="replace").read()
             for label, a in spec["arms"].items():
@@ -990,7 +994,8 @@ def valid_score(score, case):
 
 
 def prepare_evidence(exp, cfg, key, case):
-    """The judge's evidence dir holds exactly: rubric, defects, review body."""
+    """The judge's evidence dir holds exactly: rubric, defects, review body,
+    and the case's context when the spec gives one."""
     ev = judge_dir(cfg, key)
     if os.path.isdir(ev):
         shutil.rmtree(ev)
@@ -1001,6 +1006,8 @@ def prepare_evidence(exp, cfg, key, case):
     else:
         with open(os.path.join(ev, "defects.md"), "w") as f:
             f.write(NO_DEFECTS_TEXT)
+    if case.get("context"):
+        shutil.copyfile(case["context"], os.path.join(ev, "context.md"))
     uid = exp.keys[key]["unit"]
     with open(os.path.join(ev, "review.md"), "w") as f:
         f.write(review_body(exp.p("replays", uid, "reply.msg")))
