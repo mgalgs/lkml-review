@@ -424,6 +424,9 @@ PY
     label='other session id named on stderr'; check grep -q 'did not resume session' "$tmp/resume-other.err"
     prev=$(printf 'ab%.0s' {1..20})
     label='previous target without a session refused'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" --session-previous-target "$prev" --work-dir "$tmp/prev-alone"
+    label='previous target with sets mode refused'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" "${resume_args[@]}" --session-previous-target "$prev" --review-target-mode sets --k8s --k8s-env "$tmp/k8s.env" --seat-image registry.example/seat:sha-ab12 --work-dir "$tmp/prev-sets"
+    label='previous target with sets refusal says why'; check grep -q 'never starts a sets seat fresh' "$tmp/refuse.out"
+    label='previous target with sets refusal wrote nothing'; check test ! -e "$tmp/prev-sets"
     label='short previous target refused'; check refuse 2 "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" "${resume_args[@]}" --session-previous-target abab --work-dir "$tmp/prev-short"
     "$script" "${args[@]}" --personas-ref "$new_ref" --fork-sandbox "$fs" "${resume_args[@]}" --session-previous-target "$prev" --work-dir "$tmp/prev-prepared" --prepare-only > /dev/null 2>&1
     label='previous target recorded where the postmaster reads it'; check python3 - "$tmp/prev-prepared" "$prev" <<'PY'

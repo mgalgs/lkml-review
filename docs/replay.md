@@ -161,7 +161,9 @@ the seat's review of SHA, so the wake must not resume it and must stage it
 at `/thread/previous-transcript.jsonl`. A wake that resumes exits 3; one
 whose postmaster logged no `previous-transcript ... staged=yes` event exits
 7. Otherwise the run records `faithful: true`; the resume checks above do
-not apply.
+not apply. It is refused (exit 2) with `--review-target-mode sets`, and the
+experiment spec refuses `previous_target` under `review_target_mode: sets`:
+the live postmaster never starts a `sets` seat fresh, it always resumes.
 
 A host resume can change the conversation prefix because its working path,
 OS and injected project context differ from the live pod. Claude may then

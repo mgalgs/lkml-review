@@ -511,6 +511,9 @@ def validate_spec(spec_path, cfg, deep=True):
                 pt = s.get("previous_target")
                 if pt is not None and not (isinstance(pt, str) and SHA40.match(pt)):
                     errors.append(f"{where}.session.previous_target: a full 40-hex commit")
+                elif pt is not None and rtm == "sets":
+                    errors.append(f"{where}.session.previous_target: not with review_target_mode sets; "
+                                  "the live postmaster never starts a sets seat fresh, it always resumes")
                 case["session"] = {"transcript": tr, "id": s.get("id"), "cut": s.get("cut"),
                                    "live_cli_version": str(s.get("live_cli_version", "")),
                                    "previous_target": pt}

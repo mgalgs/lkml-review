@@ -135,6 +135,14 @@ label='validate refuses an unknown key'; check bad key '/^seed:/a surprise: 1' "
 label='validate refuses a duplicate key'; check bad dup '/^seed:/a seat: core' 'duplicate key'
 label='validate refuses an unknown review_target_mode'; check bad rtm '/^seed:/a review_target_mode: lead' 'review_target_mode: must be follow or sets'
 label='validate refuses review_target_mode sets on the host'; check bad rtmhost '/^seed:/a review_target_mode: sets' 'review_target_mode: sets needs mode k8s'
+mkspec "$R/good-k8s.yaml" valid k8s 2
+label='validate accepts the k8s spec'; check runit validate "$R/good-k8s.yaml"
+sed -e '/^seed:/a review_target_mode: sets' "$R/good-k8s.yaml" > "$R/bad-rtmprev.yaml"
+runit validate "$R/bad-rtmprev.yaml" > "$R/bad-rtmprev.out" 2>&1; rc=$?
+label='validate refuses previous_target under review_target_mode sets'; check test "$rc" -ne 0
+label='the sets previous_target refusal says why'; check grep -q 'ctl1.session.previous_target: not with review_target_mode sets; the live postmaster never starts a sets seat fresh' "$R/bad-rtmprev.out"
+sed -e '/^seed:/a review_target_mode: sets' -e 's/, previous_target: [0-9a-f]*}/}/' "$R/good-k8s.yaml" > "$R/good-sets.yaml"
+label='validate accepts a sets spec without previous_target'; check runit validate "$R/good-sets.yaml"
 label='validate refuses a missing context file'; check bad context "s|defects: $tmp/defects.md}|defects: $tmp/defects.md, context: $tmp/no-context.md}|" 'context: file does not exist'
 label='validate refuses equal control and test arms'; check bad arms "s/^test_arm: .*/test_arm: $ARM_C/" 'must differ'
 cp "$R/bad-cut.yaml" "$R/queue/bad.yaml"; cp "$R/good.yaml" "$R/queue/good.yaml"
@@ -283,7 +291,8 @@ label='D: on-settle ran once even with failures'; check test "$(count "$CTL/sett
 # ---- scenario S: a sets (author) seat --------------------------------------
 world s
 mkspec "$R/queue/s.yaml" exp-sets k8s 2
-sed -i '/^seed:/a review_target_mode: sets' "$R/queue/s.yaml"
+# A sets seat always resumes its session live, so its case has no previous_target.
+sed -i -e '/^seed:/a review_target_mode: sets' -e 's/, previous_target: [0-9a-f]*}/}/' "$R/queue/s.yaml"
 setoutcomes '["missed","missed"]' '["caught","caught"]'
 printf '{"esc1.%s.1": {"until_attempt": 1, "mode": "noupstream"}}\n' "$ARM_T" > "$CTL/replay-fail.json"
 runit run > "$R/run.out" 2>&1; rc=$?

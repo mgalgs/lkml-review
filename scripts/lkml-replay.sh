@@ -9,7 +9,8 @@
 # review of SHA, so a postmaster that starts follow seats fresh on a new
 # review target must NOT resume it and must stage it at
 # /thread/previous-transcript.jsonl; a wake that resumes exits 3, one that
-# stages nothing exits 7.
+# stages nothing exits 7. It is refused with --review-target-mode sets: the
+# live postmaster never starts a sets seat fresh.
 #
 # --review-target-mode follow|sets states the live seat's `review-target`
 # (default follow). `sets` is the author seat: the staged postmaster hands
@@ -104,6 +105,10 @@ fi
 if [[ -n "$fresh_from" ]]; then
     ((resume)) || die '--session-previous-target requires --session-transcript, --session-id and --session-cut'
     [[ "$fresh_from" =~ ^[0-9a-f]{40}$ ]] || die '--session-previous-target must be a full 40-hex commit'
+    # pm_seat_fresh_from returns early for any seat that is not `follow`:
+    # the live postmaster always resumes a `sets` seat's session.
+    [[ "$review_target_mode" == follow ]] \
+        || die '--session-previous-target is refused with --review-target-mode sets: the live postmaster never starts a sets seat fresh, it always resumes its session'
 fi
 [[ -z "$attachments_dir" ]] || attachments_dir=$(readlink -f "$attachments_dir")
 if [[ -n "$claude_credentials" ]]; then
