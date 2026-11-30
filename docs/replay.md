@@ -407,6 +407,7 @@ launch_interval: 60       # minimum seconds between successive replay launches
 quota_gate: /path/to/command   # exit 0 = go; run before EVERY launch
 quota_interval: 300       # seconds between re-checks while paused
 on_settle: /path/to/command    # run once per experiment: <name> <report-path>
+fork_runs_root: /var/tmp/claude-scratch/forks   # a k8s replay's fork run dir is removed only inside this
 ```
 
 `--replay-concurrency` and `--judge-concurrency` override the config; a spec

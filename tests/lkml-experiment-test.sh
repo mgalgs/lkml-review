@@ -19,6 +19,7 @@ tmp=$(mktemp -d /var/tmp/claude-scratch/lkml-experiment-test.XXXXXX)
 trap '[[ -z "${KEEP_EXPERIMENT_TEST_TMP:-}" ]] && rm -rf -- "$tmp"' EXIT
 export LKML_EXPERIMENT_REPLAY_SCRIPT=$d/replay-stub.py LKML_EXPERIMENT_FORK_SANDBOX=$d/fs-stub.py
 export LKML_EXPERIMENT_PERSONAS_REPO=$repo LKML_EXPERIMENT_WORK_ROOT=$tmp/work
+export LKML_EXPERIMENT_FORK_RUNS_ROOT=$tmp
 
 # ---- fixtures ------------------------------------------------------------
 project=$tmp/project

@@ -167,7 +167,7 @@ def read_json(path, default=None):
 RUNNER_KEYS = ("replay_script", "fork_sandbox_cmd", "personas_repo", "work_root",
                "quota_gate", "quota_interval", "launch_interval",
                "replay_concurrency", "judge_concurrency", "on_settle",
-               "poll_interval", "judge_wait_timeout")
+               "poll_interval", "judge_wait_timeout", "fork_runs_root")
 
 
 def load_runner_config(root):
@@ -176,7 +176,8 @@ def load_runner_config(root):
            "work_root": DEFAULT_WORK_ROOT, "quota_gate": None,
            "quota_interval": 300, "launch_interval": 60,
            "replay_concurrency": 2, "judge_concurrency": 4, "on_settle": None,
-           "poll_interval": 1, "judge_wait_timeout": 3600}
+           "poll_interval": 1, "judge_wait_timeout": 3600,
+           "fork_runs_root": os.path.join(SCRATCH_ROOTS[0], "forks")}
     path = os.path.join(root, "runner.yaml")
     if os.path.exists(path):
         data = load_yaml(path)
@@ -197,6 +198,8 @@ def load_runner_config(root):
         cfg["personas_repo"] = env["LKML_EXPERIMENT_PERSONAS_REPO"]
     if env.get("LKML_EXPERIMENT_WORK_ROOT"):
         cfg["work_root"] = env["LKML_EXPERIMENT_WORK_ROOT"]
+    if env.get("LKML_EXPERIMENT_FORK_RUNS_ROOT"):
+        cfg["fork_runs_root"] = env["LKML_EXPERIMENT_FORK_RUNS_ROOT"]
     if not cfg["personas_repo"]:
         cfg["personas_repo"] = os.path.dirname(os.path.dirname(os.path.realpath(cfg["replay_script"])))
     for k in ("quota_interval", "launch_interval", "poll_interval", "judge_wait_timeout"):
@@ -825,8 +828,13 @@ def run_replay(exp, cfg, uid, attempt, stop):
         cleanup_note = []
         try:
             if k8s_dir and os.path.isdir(k8s_dir) and not stop.protected(k8s_dir, exp, cfg):
-                shutil.rmtree(k8s_dir, ignore_errors=True)
+                # The path is read from a file the replay's run dir holds:
+                # remove it only inside fork-sandbox's own run area.
+                safe_rmtree(k8s_dir, cfg["fork_runs_root"])
                 cleanup_note.append("k8s run dir removed")
+        except Exception as e:
+            cleanup_note.append(f"k8s run dir kept: {type(e).__name__}")
+        try:
             if os.path.isdir(work):
                 safe_rmtree(work, cfg["work_root"])
                 cleanup_note.append("work dir removed")
