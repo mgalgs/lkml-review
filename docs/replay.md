@@ -245,8 +245,23 @@ Everything lives under one root (`--root DIR` or `$LKML_EXPERIMENT_ROOT`):
 <root>/queue/*.yaml      one spec per experiment
 <root>/<name>/           spec.json (frozen copy, bar included), state/,
                          replays/, scores/, keys.json, results.md
-<root>/.judge/<key>/     judge evidence: rubric, defects, review body only
 ```
+
+Replay work dirs and judge staging live under the work root (`work_root` in
+the runner config, default `/var/tmp/claude-scratch/lkml-experiment`):
+
+```
+<work_root>/<key>-a<n>/      one replay attempt, named by its blind key
+<work_root>/judge/<key>/     judge evidence: rubric, defects, review body only
+<work_root>/judge/prompts/   the judge handoff
+```
+
+`fork-sandbox run` takes an `--attach-dir` and a handoff only from under
+`/var/tmp/claude-scratch/`, so `run` and `validate` refuse a work root
+outside it. The root can live anywhere. A work dir is named by the blind key
+rather than the case and arm because in host mode the seat's clone sits under
+it: its absolute path is in the seat's prompt, and a review that quotes it
+would hand the judge the arm.
 
 ```sh
 scripts/lkml-experiment.py --root ~/experiments validate spec.yaml   # check before queueing
@@ -359,7 +374,7 @@ experiment's frozen `spec.json` at start, so it cannot drift. Defaults:
 
 Each valid replay gets one `fork-sandbox run --wait` against the project at
 the review sha (`--checkout`), `--no-services`, the judge model pinned. Its
-evidence dir (`<root>/.judge/<key>/`, attached with `--attach-dir`) holds
+evidence dir (`<work_root>/judge/<key>/`, attached with `--attach-dir`) holds
 exactly `rubric.md`, `defects.md` (a control case's says there is nothing to
 score) and `review.md`, the reply with mail headers stripped. Units get
 opaque keys from a seeded shuffle; the key-to-arm map is
@@ -379,7 +394,7 @@ outbox has no valid `score.json` is retried (default 2), then failed.
 replay_script: /path/to/lkml-replay.sh   # default: the sibling script
 fork_sandbox_cmd: fork-sandbox
 personas_repo: /path/to/lkml-review      # where arm refs resolve
-work_root: /var/tmp/claude-scratch/lkml-experiment   # replay work dirs
+work_root: /var/tmp/claude-scratch/lkml-experiment   # replay work dirs, judge staging; must be under /var/tmp/claude-scratch/
 replay_concurrency: 2
 judge_concurrency: 4
 launch_interval: 60       # minimum seconds between successive replay launches

@@ -175,7 +175,7 @@ assert '--personas-overlay' in t and sys.argv[3] in t and '--k8s' in t and sys.a
 assert '--session-previous-target' in t and '--seat-image' in t
 PY
 label='A: kept the replay record, summary and reply'; check bash -c "[[ -f '$R/exp-one/replays/esc1.$ARM_T.2/replay.json' && -f '$R/exp-one/replays/esc1.$ARM_T.2/summary.json' && -f '$R/exp-one/replays/esc1.$ARM_T.2/reply.msg' ]]"
-label='A: work dirs (seeded transcript) removed'; check bash -c "[[ -z \$(ls '$tmp/work' | grep '^exp-one') ]]"
+label='A: work dirs (seeded transcript) removed'; check bash -c "[[ -z \$(ls '$tmp/work' | grep -E '^j[0-9a-f]+-a[0-9]+\$') ]]"
 label='A: k8s fork run dirs removed'; check bash -c "[[ -z \$(ls '$CTL/k8s' 2>/dev/null) ]]"
 label="A: the replay thread's refs were deleted"; check python3 -I - "$project" "$src_tid" <<'PY'
 import subprocess, sys
@@ -187,9 +187,9 @@ import json, sys
 r = json.load(open(sys.argv[1]))['result']['meta']
 assert r['launch_model'] == 'opus' and r['init_model'] == 'opus' and r['context_window'] == {'opus': 1000000}, r
 PY
-label='A: blindness (evidence, args, branches, key map, launch order)'; check python3 -I - "$R" "$CTL" exp-one "$ARM_C" "$ARM_T" "$old_ref" "$new_ref" "$tmp/overlay" <<'PY'
+label='A: blindness (evidence, args, branches, key map, launch order)'; check python3 -I - "$R" "$CTL" exp-one "$tmp/work/judge" "$ARM_C" "$ARM_T" "$old_ref" "$new_ref" "$tmp/overlay" <<'PY'
 import json, os, sys
-root, ctl, name, *secrets = sys.argv[1:]
+root, ctl, name, judge_root, *secrets = sys.argv[1:]
 keys = json.load(open(f'{root}/{name}/keys.json'))
 rows = [json.loads(l) for l in open(f'{ctl}/judge.log')]
 for r in rows:
@@ -198,14 +198,24 @@ for r in rows:
     assert r['branch'].startswith('sbx-lkml-judge-j') and r['branch'].split('-')[-1] in keys, r['branch']
     assert sorted(os.listdir(r['ev'])) == ['defects.md', 'review.md', 'rubric.md'], os.listdir(r['ev'])
     assert not os.path.abspath(r['ev']).startswith(os.path.abspath(f'{root}/{name}/'))
-for dirpath, _, files in os.walk(f'{root}/.judge'):
+assert os.path.isdir(judge_root)
+for dirpath, _, files in os.walk(judge_root):
     for f in files:
         text = open(os.path.join(dirpath, f), errors='replace').read()
         assert not any(s in text for s in secrets), os.path.join(dirpath, f)
-assert not os.path.abspath(f'{root}/{name}/keys.json').startswith(os.path.abspath(f'{root}/.judge'))
+assert not os.path.abspath(f'{root}/{name}/keys.json').startswith(os.path.abspath(judge_root))
+for r in rows:
+    assert os.path.realpath(r['ev']).startswith(os.path.realpath(judge_root) + '/'), r['ev']
 arms = [keys[r['branch'].split('-')[-1]]['unit'].split('.')[1] for r in rows]
 changes = sum(1 for a, b in zip(arms, arms[1:]) if a != b)
 assert changes >= 3, arms        # a grouped order has one change
+PY
+label='A: no replay work dir names an arm label or personas ref'; check python3 -I - "$CTL/replay.log" "$ARM_C" "$ARM_T" "$old_ref" "$new_ref" <<'PY'
+import json, os, sys
+log, *secrets = sys.argv[1:]
+for r in (json.loads(l) for l in open(log)):
+    work = r['argv'][r['argv'].index('--work-dir') + 1]
+    assert not any(s in work for s in secrets), work
 PY
 label='A: nothing marked as transcript content reached any log or report'; check bash -c "! grep -rq 'TRANSCRIPT-MARKER' '$R' '$R/run.out'"
 label='A: status shows counts, not contents'; runit status > "$R/status.out"; check bash -c "grep -q 'replays 20 done 0 running 0 failed 0 pending of 20' '$R/status.out' && grep -q 'judges 20 done' '$R/status.out' && ! grep -q 'Review text' '$R/status.out'"
@@ -319,6 +329,25 @@ runit run > "$R/run.out" 2>&1
 label='I: a judge that never writes a score is retried twice, then failed'; check test "$(count "$CTL/judge.log")" -eq 12
 label='I: failed judges make the verdict INCONCLUSIVE'; check test "$(verdict exp-eight)" = INCONCLUSIVE
 label='I: status counts failed judges'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q 'judges 0 done 0 running 4 failed'"
+
+# ---- scenario J: a root outside the scratch root ------------------------
+# fork-sandbox run (and fs-stub) takes judge evidence and handoffs only from
+# under the scratch root; the runner stages them under the work root, so the
+# experiment root itself may live anywhere.
+outside=$(mktemp -d /tmp/lkml-experiment-root.XXXXXX)
+world j
+R=$outside/root; mkdir -p "$R/queue"; cp "$tmp/root-j/runner.yaml" "$R/"; export R
+mkspec "$R/queue/j.yaml" exp-nine host 1
+setoutcomes '["missed"]' '["caught"]'
+runit run > "$R/run.out" 2>&1; rc=$?
+label='J: a root outside the scratch root runs'; check test "$rc" -eq 0
+label='J: no judge launch was refused'; check test ! -e "$CTL/judge-refused.log"
+label='J: every judge produced a score'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q 'judges 4 done 0 running 0 failed'"
+LKML_EXPERIMENT_WORK_ROOT=$outside/work runit validate "$tmp/root-val/good.yaml" > "$R/val.out" 2>&1; rc=$?
+label='J: validate refuses a work root outside the scratch root'; check bash -c "[[ $rc -ne 0 ]] && grep -q 'not under' '$R/val.out'"
+LKML_EXPERIMENT_WORK_ROOT=$outside/work runit run > "$R/run-w.out" 2>&1; rc=$?
+label='J: run refuses a work root outside the scratch root'; check bash -c "[[ $rc -ne 0 ]] && grep -q 'not under' '$R/run-w.out'"
+rm -rf -- "$outside"
 
 printf '%s passed, %s failed\n' "$pass" "$fail"
 ((fail==0))

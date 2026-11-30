@@ -17,6 +17,15 @@ def opt(name):
 ctl = os.environ["CTL"]
 branch = opt("--branch")
 ev = opt("--attach-dir")
+# The real launcher refuses an attach dir or handoff outside the scratch root
+# (no run dir line, a non-zero exit); so does the stub.
+scratch = os.path.join(os.path.realpath("/var/tmp"), "claude-scratch") + os.sep
+for path in (ev, a[-1]):
+    if not os.path.realpath(path).startswith(scratch):
+        with open(os.path.join(ctl, "judge-refused.log"), "a") as f:
+            f.write(path + "\n")
+        sys.stderr.write(f"Error: {path} is not under the scratch root\n")
+        sys.exit(1)
 with open(os.path.join(ctl, "judge.log"), "a") as f:
     f.write(json.dumps({"t": time.time(), "branch": branch, "argv": a, "ev": ev}) + "\n")
 run_dir = os.path.join(ctl, "judgeruns", branch)

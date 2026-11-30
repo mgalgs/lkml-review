@@ -18,10 +18,21 @@ The root holds everything (--root, or $LKML_EXPERIMENT_ROOT):
 
   <root>/runner.yaml        optional runner config (see docs/replay.md)
   <root>/queue/*.yaml       one spec per experiment, dropped by the operator
-  <root>/<name>/            one experiment: spec.yaml (the frozen copy, bar
+  <root>/<name>/            one experiment: spec.json (the frozen copy, bar
                             included), state/, replays/, scores/, keys.json
                             (blind key -> arm map), results.md
-  <root>/.judge/<key>/      evidence dirs: rubric, defects, review body only
+
+Replay work dirs and the judges' evidence and handoff live under the work
+root (runner config work_root, default /var/tmp/claude-scratch/lkml-experiment):
+
+  <work_root>/<key>-a<n>/        a replay attempt's work dir, named by the
+                                 blind key so the seat never sees its arm
+  <work_root>/judge/<key>/       evidence dirs: rubric, defects, review body only
+  <work_root>/judge/prompts/     the judge handoff
+
+fork-sandbox run accepts an --attach-dir and a handoff only under the
+scratch root (/var/tmp/claude-scratch/), so `run` and `validate` refuse a
+work root outside it; the root itself may live anywhere.
 
 `run` is one long-lived process; it takes the root's lock (a second `run`
 refuses), works the queue until every experiment is settled, writes each
@@ -77,6 +88,9 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(HERE)
 DEFAULT_JUDGE_PROMPT = os.path.join(REPO, "docs", "experiment", "judge-prompt.md")
 DEFAULT_WORK_ROOT = "/var/tmp/claude-scratch/lkml-experiment"
+# fork-sandbox run refuses an --attach-dir or handoff outside these.
+SCRATCH_ROOTS = (os.path.join(os.path.realpath("/var/tmp"), "claude-scratch"),
+                 os.path.realpath("/tmp/claude-scratch"))
 UUID = re.compile(r"^[0-9a-f-]{36}$")
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 IDENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -192,6 +206,19 @@ def load_runner_config(root):
         if not isinstance(cfg[k], int) or isinstance(cfg[k], bool) or cfg[k] < 1:
             raise SpecError(f"{path}: {k} must be a positive integer")
     return cfg
+
+
+def check_work_root(cfg):
+    """The judges' evidence and handoff are staged under the work root, and
+    fork-sandbox run takes them only from under the scratch root."""
+    real = os.path.realpath(cfg["work_root"])
+    if not any(real.startswith(r + os.sep) for r in SCRATCH_ROOTS):
+        raise SpecError(f"work_root {cfg['work_root']} is not under {SCRATCH_ROOTS[0]}/: "
+                        "fork-sandbox run refuses judge evidence and handoffs from anywhere else")
+
+
+def judge_dir(cfg, *parts):
+    return os.path.join(cfg["work_root"], "judge", *parts)
 
 
 def argv_of(value):
@@ -566,8 +593,9 @@ def prepare_check(spec, cfg):
     errors = []
     os.makedirs(cfg["work_root"], exist_ok=True)
     for case in spec["cases"]:
-        for arm in spec["arms"]:
-            work = os.path.join(cfg["work_root"], f"validate-{os.getpid()}-{case['id']}-{arm}")
+        for arm_index, arm in enumerate(spec["arms"]):
+            # Indexed, not labelled: nothing under the work root names an arm.
+            work = os.path.join(cfg["work_root"], f"validate-{os.getpid()}-{case['id']}-{arm_index}")
             argv = replay_argv(spec, case, arm, work, cfg, ["--prepare-only"])
             try:
                 r = subprocess.run(argv, capture_output=True, text=True, timeout=300)
@@ -735,7 +763,10 @@ def run_replay(exp, cfg, uid, attempt, stop):
     spec = exp.spec
     cid, arm, _rep = uid.split(".")
     case = exp.case(cid)
-    work = os.path.join(cfg["work_root"], f"{spec['name']}-{uid}-a{attempt}")
+    # Named by the blind key, never the unit id: in host mode the seat's clone
+    # sits under this dir and its absolute path reaches the seat's prompt and
+    # can be quoted in the review the judge reads.
+    work = os.path.join(cfg["work_root"], f"{exp.key_of(uid)}-a{attempt}")
     os.makedirs(cfg["work_root"], exist_ok=True)
     if os.path.exists(work):
         safe_rmtree(work, cfg["work_root"])
@@ -873,9 +904,9 @@ def valid_score(score, case):
     return None
 
 
-def prepare_evidence(exp, key, case):
+def prepare_evidence(exp, cfg, key, case):
     """The judge's evidence dir holds exactly: rubric, defects, review body."""
-    ev = os.path.join(exp.root, ".judge", key)
+    ev = judge_dir(cfg, key)
     if os.path.isdir(ev):
         shutil.rmtree(ev)
     os.makedirs(ev)
@@ -895,7 +926,7 @@ def run_judge(exp, cfg, key, attempt, handoff, stop):
     spec = exp.spec
     uid = exp.keys[key]["unit"]
     case = exp.case(uid.split(".")[0])
-    ev = prepare_evidence(exp, key, case)
+    ev = prepare_evidence(exp, cfg, key, case)
     branch = f"sbx-lkml-judge-{key}" + (f"-r{attempt}" if attempt > 1 else "")
     argv = argv_of(cfg["fork_sandbox_cmd"]) + [
         "run", "--wait", "--wait-timeout", str(int(cfg["judge_wait_timeout"])),
@@ -1306,7 +1337,7 @@ class Runner:
 
     def handoff_for(self, exp):
         data = open(exp.spec["judge_prompt"], "rb").read()
-        d = os.path.join(self.root, ".judge", "prompts")
+        d = judge_dir(self.cfg, "prompts")
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, hashlib.sha256(data).hexdigest()[:12] + ".md")
         if not os.path.exists(path):
@@ -1455,6 +1486,7 @@ def lock_held(root):
 
 def cmd_run(root, args):
     cfg = load_runner_config(root)
+    check_work_root(cfg)
     fd = take_lock(root)
     if fd is None:
         print(f"Error: another runner holds {os.path.join(root, 'runner.lock')}", file=sys.stderr)
@@ -1521,6 +1553,7 @@ def cmd_report(root, args):
 
 def cmd_validate(root, args):
     cfg = load_runner_config(root)
+    check_work_root(cfg)
     spec, errors = validate_spec(args.spec, cfg)
     if errors:
         for e in errors:

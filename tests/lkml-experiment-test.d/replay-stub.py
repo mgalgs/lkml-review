@@ -24,9 +24,19 @@ if "--prepare-only" in a:
     sys.exit(0)
 
 base = os.path.basename(work)
-m = re.match(r"^(.+)-([^.-]+)\.([^.]+)\.(\d+)-a(\d+)$", base)
-exp, case, arm, rep, attempt = m.group(1), m.group(2), m.group(3), int(m.group(4)), int(m.group(5))
-unit = f"{case}.{arm}.{rep}"
+# The runner names a work dir by the blind key only; the stub, like the test,
+# may look the unit up in the key map the seat itself never sees.
+m = re.match(r"^(j[0-9a-f]+)-a(\d+)$", base)
+assert m, f"work dir {base} is not <key>-a<n>"
+key, attempt = m.group(1), int(m.group(2))
+unit = None
+root = os.environ["R"]
+for name in os.listdir(root):
+    kp = os.path.join(root, name, "keys.json")
+    if os.path.isfile(kp) and key in json.load(open(kp)):
+        unit = json.load(open(kp))[key]["unit"]
+case, arm, rep = unit.split(".")
+rep = int(rep)
 k8s = "--k8s" in a
 resumed_args = "--session-id" in a
 prev = "--session-previous-target" in a
