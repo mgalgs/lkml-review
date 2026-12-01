@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 
@@ -32,10 +33,14 @@ ctx = hashlib.sha256(open(ctx_path, "rb").read()).hexdigest() if os.path.isfile(
 with open(os.path.join(ctl, "judge.log"), "a") as f:
     f.write(json.dumps({"t": time.time(), "branch": branch, "argv": a, "ev": ev,
                         "ev_files": sorted(os.listdir(ev)), "ctx": ctx}) + "\n")
-run_dir = os.path.join(ctl, "judgeruns", branch)
+base = os.path.join(ctl, "judgeruns")
+if os.path.exists(os.path.join(ctl, "rundir-base.json")):
+    base = json.load(open(os.path.join(ctl, "rundir-base.json")))
+run_dir = os.path.join(base, branch)
 os.makedirs(os.path.join(run_dir, "outbox"))
 print("starting")
 print(f"  run dir:  {run_dir}")
+sys.stdout.flush()
 nofile = os.path.exists(os.path.join(ctl, "judge-nofile-always")) or (
     os.path.exists(os.path.join(ctl, "judge-nofile-first")) and not re.search(r"-r\d+$", branch))
 
@@ -51,6 +56,13 @@ def finish():
                  "verdict": "Changes-Requested", "other_blocking": [{"point": "p", "call": c} for c in blocking]}
         json.dump(score, open(os.path.join(run_dir, "outbox", "score.json"), "w"))
         open(os.path.join(run_dir, "outbox", "score.md"), "w").write("score\n")
+    # Like the real launcher, the run's branch is fetched back into the
+    # project before the run ends.
+    for _ in range(20):
+        if subprocess.run(["git", "-C", a[-2], "branch", "-f", "--", branch, opt("--checkout")],
+                          capture_output=True).returncode == 0:
+            break
+        time.sleep(0.05)
     open(os.path.join(run_dir, "exit-code"), "w").write("0\n")
 
 

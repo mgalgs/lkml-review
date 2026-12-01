@@ -608,6 +608,44 @@ def safe_rmtree(path, under):
     shutil.rmtree(real, ignore_errors=True)
 
 
+# The branches this runner names for its own fork-sandbox runs. Cleanup
+# deletes a branch only by its exact recorded name, and only with one of
+# these prefixes: never by pattern.
+RUNNER_BRANCH_PREFIXES = ("sbx-lkml-judge-", "sbx-lkml-review-")
+
+
+def cleanup_run(exp, cfg, stop, run_dir, branch):
+    """Delete one harvested fork-sandbox run: its run dir, only inside
+    fork-sandbox's own runs root, and the branch it fetched into the
+    project, by its exact recorded name. Each step is independent: a failure
+    is noted and the next one still runs. Returns notes for the unit state."""
+    notes = []
+    try:
+        if run_dir and os.path.isdir(run_dir):
+            if stop.protected(run_dir, exp, cfg):
+                notes.append("run dir kept: protected")
+            else:
+                safe_rmtree(run_dir, cfg["fork_runs_root"])
+                notes.append("run dir removed")
+    except Exception as e:
+        notes.append(f"run dir kept: {type(e).__name__}")
+    try:
+        if not branch:
+            pass
+        elif not (isinstance(branch, str) and branch.startswith(RUNNER_BRANCH_PREFIXES)
+                  and re.match(r"^[A-Za-z0-9._-]+$", branch) and ".." not in branch):
+            notes.append("branch kept: not the runner's")
+        elif git(exp.spec["project"], "show-ref", "--verify", "--quiet", f"refs/heads/{branch}").returncode != 0:
+            notes.append("branch absent")
+        elif git(exp.spec["project"], "branch", "-D", "--", branch).returncode == 0:
+            notes.append("branch deleted")
+        else:
+            notes.append("branch kept: git branch -D failed")
+    except Exception as e:
+        notes.append(f"branch kept: {type(e).__name__}")
+    return notes
+
+
 def prepare_check(spec, cfg):
     """Run the replay script's --prepare-only once per case and arm."""
     errors = []
@@ -1463,6 +1501,20 @@ class Runner:
                     log(f"judge {name}/{ident} invalid: {result['reason']}"
                         + (" -- giving up" if st["status"] == "failed" else " -- will retry"))
                 exp.save_judge(ident, st)
+                self.cleanup(exp, "judge", ident, result, exp.save_judge, exp.judge_state)
+
+    def cleanup(self, exp, kind, ident, result, save, load):
+        """After a run's result is harvested and its retry decided, delete
+        its run dir and fetched branch. Never for a unit cut short by a stop:
+        its run is harvested on restart."""
+        if not (result.get("run_dir") or result.get("branch")):
+            return
+        notes = cleanup_run(exp, self.cfg, self.stop, result.get("run_dir"), result.get("branch"))
+        if any("kept" in n for n in notes):
+            log(f"{kind} {exp.name}/{ident} cleanup: " + "; ".join(notes))
+        st = load(ident)
+        st.setdefault("cleanup", []).append({"attempt": result.get("attempt"), "notes": notes})
+        save(ident, st)
 
     def running(self, kind, name=None):
         return sum(1 for (k, n, _) in self.threads if k == kind and (name is None or n == name))

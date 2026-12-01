@@ -115,6 +115,14 @@ setoutcomes() {
     printf '{"esc1.%s": %s, "esc1.%s": %s}\n' "$ARM_C" "$1" "$ARM_T" "$2" > "$CTL/outcome.json"
 }
 verdict() { runit report "$1" 2>/dev/null | sed -n 's/^VERDICT: //p'; }
+# runner_branches: the project's branches with the runner's own prefixes,
+# apart from the decoy no run recorded.
+runner_branches() {
+    git -C "$project" for-each-ref --format='%(refname:short)' refs/heads/ \
+        | grep -E '^sbx-lkml-(judge|review)-' | grep -v '^sbx-lkml-judge-decoy$'
+}
+no_runner_branches() { [[ -z "$(runner_branches)" ]]; }
+empty_dir() { [[ -z "$(ls -A "$1" 2>/dev/null)" ]]; }
 
 # ---- validation ----------------------------------------------------------
 world val
@@ -167,6 +175,8 @@ printf '["esc1.%s.1"]\n' "$ARM_T" > "$CTL/tid-is-source.json"
 # record names: neither is the replay's to delete.
 git -C "$project" branch -f "sbx-mail-${src_tid:0:8}-core-9" "$sha"
 git -C "$project" branch -f keep-me "$sha"
+# A branch with the runner's prefix that no run recorded: never deleted by pattern.
+git -C "$project" branch -f sbx-lkml-judge-decoy "$sha"
 printf '["esc1.%s.2"]\n' "$ARM_C" > "$CTL/rogue-branch.json"
 runit run > "$R/run.out" 2>&1; rc=$?
 label='A: run exits 0'; check test "$rc" -eq 0
@@ -194,7 +204,17 @@ assert '--session-previous-target' in t and '--seat-image' in t
 PY
 label='A: kept the replay record, summary and reply'; check bash -c "[[ -f '$R/exp-one/replays/esc1.$ARM_T.2/replay.json' && -f '$R/exp-one/replays/esc1.$ARM_T.2/summary.json' && -f '$R/exp-one/replays/esc1.$ARM_T.2/reply.msg' ]]"
 label='A: work dirs (seeded transcript) removed'; check bash -c "[[ -z \$(ls '$tmp/work' | grep -E '^j[0-9a-f]+-a[0-9]+\$') ]]"
-label='A: k8s fork run dirs removed'; check bash -c "[[ -z \$(ls '$CTL/k8s' 2>/dev/null) ]]"
+label='A: every judge run dir removed after harvest'; check empty_dir "$CTL/judgeruns"
+label='A: every judge branch fetched into the project deleted'; check no_runner_branches
+label='A: a runner-prefixed branch no run recorded is kept'; check git -C "$project" show-ref --verify --quiet refs/heads/sbx-lkml-judge-decoy
+label='A: the judge state records the cleanup'; check python3 -I - "$R/exp-one/state/judge" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+for fn in os.listdir(d):
+    st = json.load(open(os.path.join(d, fn)))
+    assert st['cleanup'][-1]['notes'] == ['run dir removed', 'branch deleted'], st
+PY
+label='A: k8s fork run dirs removed';check bash -c "[[ -z \$(ls '$CTL/k8s' 2>/dev/null) ]]"
 label="A: the replay thread's refs were deleted"; check python3 -I - "$project" "$src_tid" <<'PY'
 import subprocess, sys
 out = subprocess.check_output(['git', '-C', sys.argv[1], 'for-each-ref', '--format=%(refname)', 'refs/fork-sandbox/review/'], text=True).split()
@@ -421,6 +441,8 @@ mkspec "$R/queue/i.yaml" exp-eight host 1
 touch "$CTL/judge-nofile-always"
 runit run > "$R/run.out" 2>&1
 label='I: a judge that never writes a score is retried twice, then failed'; check test "$(count "$CTL/judge.log")" -eq 12
+label='I: a failed judge attempt is cleaned up too, before its retry'; check empty_dir "$CTL/judgeruns"
+label='I: no failed judge left a branch'; check no_runner_branches
 label='I: failed judges make the verdict INCONCLUSIVE'; check test "$(verdict exp-eight)" = INCONCLUSIVE
 label='I: status counts failed judges'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q 'judges 0 done 0 running 4 failed'"
 
@@ -458,11 +480,27 @@ sts = [json.load(open(os.path.join(d, f))) for f in os.listdir(d)]
 assert len(sts) == 4, sts
 for st in sts:
     assert st['status'] == 'pending' and not st.get('reasons') and st['inflight']['run_dir'], st
+    assert os.path.isdir(st['inflight']['run_dir']) and 'cleanup' not in st, st
 PY
 runit run > "$R/run2.out" 2>&1; rc=$?
 label='L: the restart exits 0 with every judge done'; check bash -c "[[ $rc -eq 0 ]] && python3 -I '$exp_py' --root '$R' status | grep -q 'judges 4 done 0 running 0 failed'"
 label='L: no judge was launched a second time'; check test "$(count "$CTL/judge.log")" -eq 4
+label='L: the harvested runs are cleaned up after the restart'; check empty_dir "$CTL/judgeruns"
+label='L: no judge branch left after the restart'; check no_runner_branches
 label='L: the restart says it harvested the runs in flight'; check test "$(grep -c 'resumed: harvesting' "$R/run2.out")" -eq 4
+
+# ---- scenario M: a run dir outside fork-sandbox's runs root is kept -------
+world m
+mkspec "$R/queue/m.yaml" exp-twelve host 1
+setoutcomes '["missed"]' '["caught"]'
+elsewhere=$(mktemp -d /var/tmp/claude-scratch/lkml-experiment-elsewhere.XXXXXX)
+printf '"%s"\n' "$elsewhere" > "$CTL/rundir-base.json"
+runit run > "$R/run.out" 2>&1; rc=$?
+label='M: run exits 0 with every judge done'; check bash -c "[[ $rc -eq 0 ]] && python3 -I '$exp_py' --root '$R' status | grep -q 'judges 4 done 0 running 0 failed'"
+label='M: a run dir outside the runs root is not deleted'; check test "$(find "$elsewhere" -mindepth 1 -maxdepth 1 | wc -l)" -eq 4
+label='M: the kept run dir is logged, the branch still deleted'; check grep -q 'cleanup: run dir kept: RuntimeError; branch deleted' "$R/run.out"
+label='M: no judge branch left'; check no_runner_branches
+rm -rf -- "$elsewhere"
 
 # ---- scenario J: a root outside the scratch root ------------------------
 # fork-sandbox run (and fs-stub) takes judge evidence and handoffs only from
