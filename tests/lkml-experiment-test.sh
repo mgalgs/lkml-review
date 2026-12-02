@@ -51,6 +51,43 @@ read -r new_ref old_ref < <(git -C "$repo" rev-list --max-count=2 HEAD | tr '\n'
 sid=0123abcd-0000-4000-8000-000000000001
 prev_target=$(printf 'c%.0s' {1..40})
 ARM_C=quokka ARM_T=walrus
+# Plain-review fixtures: a head commit on top of $sha (HEAD does not move),
+# and an unrelated root commit that is no ancestor of it.
+gitc() { git -C "$project" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false "$@"; }
+tree=$(git -C "$project" rev-parse "$sha^{tree}")
+head_sha=$(gitc commit-tree "$tree" -p "$sha" -m 'synthetic change under review')
+stray_sha=$(gitc commit-tree "$tree" -m 'unrelated root')
+printf 'Review the change {base}..{head}. Write outbox/review.md.\n' > "$tmp/review-prompt.md"
+printf 'Second prompt: read {base}..{head} closely, then write outbox/review.md.\n' > "$tmp/review-prompt-b.md"
+printf 'Review {base} and nothing else.\n' > "$tmp/review-prompt-nohead.md"
+printf '# Cover\n\nsynthetic cover letter\n' > "$tmp/cover.md"
+ARM_A=heron ARM_B=otter
+
+# mkplain <path> <name> <reps>: a plain-review spec, one claude and one codex
+# arm, an escape case with a cover and a control case without.
+mkplain() {
+    cat > "$1" <<SPEC
+name: $2
+mode: plain-review
+project: $project
+reps: $3
+timeout: 60
+rubric: $tmp/rubric.md
+judge_model: claude-judge-model
+seed: fixed-seed
+review_prompt: $tmp/review-prompt.md
+arms:
+  $ARM_A: {harness: claude, model: claude-model-x, effort: high}
+  $ARM_B: {harness: codex, model: codex-model-y, codex_args: "-c reasoning=high"}
+cases:
+  - {id: esc1, kind: escape, review_sha: $head_sha, base_sha: $sha, defects: $tmp/defects.md, cover: $tmp/cover.md}
+  - {id: ctl1, kind: control, review_sha: $head_sha, base_sha: $sha}
+SPEC
+}
+# setplain <arm-A outcomes> <arm-B outcomes> for case esc1, as json lists.
+setplain() {
+    printf '{"esc1.%s": %s, "esc1.%s": %s}\n' "$ARM_A" "$1" "$ARM_B" "$2" > "$CTL/outcome.json"
+}
 
 # mkspec <path> <name> <mode> <reps>: a two-arm, two-case spec (an escape case
 # and a control case whose wake follows a moved review target).
@@ -501,6 +538,222 @@ label='M: a run dir outside the runs root is not deleted'; check test "$(find "$
 label='M: the kept run dir is logged, the branch still deleted'; check grep -q 'cleanup: run dir kept: RuntimeError; branch deleted' "$R/run.out"
 label='M: no judge branch left'; check no_runner_branches
 rm -rf -- "$elsewhere"
+
+# ---- plain-review: validation ----------------------------------------------
+world pval
+mkplain "$R/good.yaml" plain-valid 2
+label='plain: validate accepts a good spec'; check runit validate "$R/good.yaml"
+pbad() { # name sed-expr expected-text
+    sed "$2" "$R/good.yaml" > "$R/bad-$1.yaml"
+    runit validate "$R/bad-$1.yaml" > "$R/bad-$1.out" 2>&1
+    local rc=$?
+    [[ $rc -ne 0 ]] && grep -q -- "$3" "$R/bad-$1.out"
+}
+label='plain: refuses a seat'; check pbad seat '/^seed:/a seat: core' 'seat: a replay key; mode plain-review does not take it'
+label='plain: refuses a spec-level model'; check pbad model '/^seed:/a model: opus' 'model: a replay key'
+label='plain: refuses thinking'; check pbad thinking '/^seed:/a thinking: high' 'thinking: a replay key'
+label='plain: refuses review_target_mode'; check pbad rtm '/^seed:/a review_target_mode: follow' 'review_target_mode: a replay key'
+label='plain: refuses k8s'; check pbad k8s "/^seed:/a k8s: {env_file: $tmp/k8s.env, seat_image: x}" 'k8s: a replay key'
+label='plain: refuses fork_sandbox'; check pbad fsb "/^seed:/a fork_sandbox: {dir: $tmp}" 'fork_sandbox: a replay key'
+label='plain: refuses control_arm'; check pbad ctlarm "/^seed:/a control_arm: $ARM_A" 'control_arm: a replay key'
+label='plain: refuses test_arm'; check pbad tstarm "/^seed:/a test_arm: $ARM_B" 'test_arm: a replay key'
+label='plain: refuses a personas_ref on an arm'; check pbad pref "s|effort: high}|effort: high, personas_ref: $old_ref}|" "arms.$ARM_A.personas_ref: a replay key"
+label='plain: refuses a case export'; check pbad export "s|cover: $tmp/cover.md}|cover: $tmp/cover.md, export: $tmp/thread.json}|" 'case esc1.export: a replay key'
+label='plain: refuses a case session'; check pbad session "s|base_sha: $sha}|base_sha: $sha, session: {id: x}}|" 'case ctl1.session: a replay key'
+label='plain: refuses an unknown harness'; check pbad harness 's/harness: codex/harness: pi/' "arms.$ARM_B.harness: claude or codex"
+label='plain: refuses effort on a codex arm'; check pbad cxeffort 's/codex_args: "-c reasoning=high"/effort: high/' "arms.$ARM_B.effort: only for harness claude"
+label='plain: refuses codex_args on a claude arm'; check pbad clcodex 's/effort: high}/codex_args: "-c x=1"}/' "arms.$ARM_A.codex_args: only for harness codex"
+label='plain: refuses a claude arm without a model'; check pbad clmodel 's/model: claude-model-x, //' "arms.$ARM_A.model: required for harness claude"
+sed 's/model: codex-model-y, //' "$R/good.yaml" > "$R/good-cxdefault.yaml"
+label='plain: accepts a codex arm without a model'; check runit validate "$R/good-cxdefault.yaml"
+label='plain: refuses a base that is no ancestor of the head'; check pbad anc "s|base_sha: $sha}|base_sha: $stray_sha}|" "case ctl1: base_sha ${stray_sha:0:12} is not an ancestor of review_sha ${head_sha:0:12}"
+label='plain: refuses a base equal to the head'; check pbad same "s|base_sha: $sha}|base_sha: $head_sha}|" 'case ctl1: base_sha equals review_sha'
+label='plain: refuses a short base sha'; check pbad short "s|base_sha: $sha}|base_sha: ${sha:0:12}}|" 'case ctl1.base_sha: required, a full 40-hex commit'
+label='plain: refuses a missing base sha'; check pbad nobase "s|, base_sha: $sha}|}|" 'case ctl1.base_sha: required'
+label='plain: refuses a head not in the project'; check pbad nohead "s|review_sha: $head_sha, base_sha: $sha}|review_sha: $(printf 'e%.0s' {1..40}), base_sha: $sha}|" 'case ctl1.review_sha: eeeeeeeeeeee is not in the project'
+label='plain: refuses a missing cover file'; check pbad cover "s|cover: $tmp/cover.md|cover: $tmp/no-cover.md|" 'case esc1.cover: file does not exist'
+label='plain: refuses a prompt without {head}'; check pbad nohead-ph "s|^review_prompt: .*|review_prompt: $tmp/review-prompt-nohead.md|" 'has no {head} placeholder'
+label='plain: refuses a spec with no prompt for an arm'; check pbad noprompt '/^review_prompt:/d' "arms.$ARM_A: no review_prompt, its own or the spec's"
+label='plain: refuses an arm prompt without a placeholder'; check pbad armph "s|effort: high}|effort: high, review_prompt: $tmp/review-prompt-nohead.md}|" 'review-prompt-nohead.md has no {head} placeholder'
+label='plain: refuses a bar for now'; check pbad bar '/^seed:/a bar: {test_catch_min: 3}' 'bar: mode plain-review takes no bar yet'
+printf 'Review {base}..{head}; you are the %s arm.\n' "$ARM_B" > "$tmp/review-prompt-leak.md"
+label='plain: refuses a prompt that names an arm'; check pbad leak "s|^review_prompt: .*|review_prompt: $tmp/review-prompt-leak.md|" "names arm '$ARM_B'; no reviewer or judge may see an arm label"
+mkplain "$R/rp.yaml" plain-valid 2
+sed -i -e '/^review_prompt:/d' -e "s|effort: high}|effort: high, review_prompt: $tmp/review-prompt.md}|" \
+    -e "s|codex_args: \"-c reasoning=high\"}|codex_args: \"-c reasoning=high\", review_prompt: $tmp/review-prompt-b.md}|" "$R/rp.yaml"
+label='plain: accepts per-arm prompts with no spec-level one'; check runit validate "$R/rp.yaml"
+mkspec "$R/replay.yaml" valid host 2
+sed '/^seed:/a review_prompt: x.md' "$R/replay.yaml" > "$R/bad-rprp.yaml"
+label='a replay spec refuses review_prompt'; check bash -c "! python3 -I '$exp_py' --root '$R' validate '$R/bad-rprp.yaml' 2>&1 | grep -q '^ok' && python3 -I '$exp_py' --root '$R' validate '$R/bad-rprp.yaml' 2>&1 | grep -q 'review_prompt: only with mode plain-review'"
+sed "s|defects: $tmp/defects.md}|defects: $tmp/defects.md, base_sha: $sha}|" "$R/replay.yaml" > "$R/bad-rpbase.yaml"
+label='a replay case refuses base_sha'; check bash -c "python3 -I '$exp_py' --root '$R' validate '$R/bad-rpbase.yaml' 2>&1 | grep -q 'case esc1.base_sha: only with mode plain-review'"
+
+# ---- scenario P: plain review end to end ------------------------------------
+world p
+mkplain "$R/queue/p.yaml" plain-one 2
+setplain '["caught","partly"]' '["missed","caught"]'
+runit run > "$R/run.out" 2>&1; rc=$?
+label='P: run exits 0'; check test "$rc" -eq 0
+label='P: one review per case x arm x rep, one judge per review'; check test "$(count "$CTL/review.log")" -eq 8 -a "$(count "$CTL/judge.log")" -eq 8
+label='P: no replay script launched'; check test ! -e "$CTL/replay.log"
+label='P: each review launched with its arm flags, the head, and the rendered prompt'; check python3 -I - "$CTL/review.log" "$R/plain-one/keys.json" "$head_sha" "$sha" "$tmp/work" "$project" "$ARM_A" "$ARM_B" <<'PY'
+import json, os, sys
+log, keys, head, base, work, project, arm_a, arm_b = sys.argv[1:]
+keys = json.load(open(keys))
+rows = [json.loads(l) for l in open(log)]
+want = f"Review the change {base}..{head}. Write outbox/review.md.\n"
+for r in rows:
+    a = r['argv']
+    key = r['branch'][len('sbx-lkml-review-'):]
+    assert keys[key]['unit'] == r['unit'], r
+    case, arm, _ = r['unit'].split('.')
+    assert a[:3] == ['run', '--wait', '--wait-timeout'] and a[3] == '60', a
+    assert a[a.index('--checkout') + 1] == head and '--no-services' in a, a
+    assert a[-2] == project and r['handoff'] == want, r
+    assert os.path.realpath(a[-1]) == os.path.realpath(os.path.join(work, 'review', key, 'handoff.md')), a
+    if arm == arm_a:
+        assert a[a.index('--harness') + 1] == 'claude' and a[a.index('--model') + 1] == 'claude-model-x', a
+        assert a[a.index('--effort') + 1] == 'high' and '--codex-args' not in a, a
+    else:
+        assert a[a.index('--harness') + 1] == 'codex' and a[a.index('--model') + 1] == 'codex-model-y', a
+        assert a[a.index('--codex-args') + 1] == '-c reasoning=high' and '--effort' not in a, a
+    if case == 'esc1':
+        ev = a[a.index('--attach-dir') + 1]
+        assert os.path.realpath(ev) == os.path.realpath(os.path.join(work, 'review', key, 'attach')), ev
+        assert r['attach_files'] == ['pr.md'] and r['pr'] == '# Cover\n\nsynthetic cover letter\n', r
+    else:
+        assert '--attach-dir' not in a and r['attach_files'] is None, a
+assert len({r['unit'] for r in rows}) == 8
+PY
+label='P: nothing a reviewer or judge sees names an arm'; check python3 -I - "$CTL/review.log" "$CTL/judge.log" "$tmp/work" "$ARM_A" "$ARM_B" <<'PY'
+import json, os, sys
+rlog, jlog, work, *labels = sys.argv[1:]
+for r in [json.loads(l) for l in open(rlog)] + [json.loads(l) for l in open(jlog)]:
+    blob = ' '.join([r['branch']] + [x for x in r['argv'] if x.startswith('/')] + [r.get('handoff') or '', r.get('pr') or ''])
+    assert not any(l in blob for l in labels), blob
+for dirpath, dirs, files in os.walk(work):
+    for n in dirs + files:
+        assert not any(l in n for l in labels), os.path.join(dirpath, n)
+    for f in files:
+        text = open(os.path.join(dirpath, f), errors='replace').read()
+        assert not any(l in text for l in labels), os.path.join(dirpath, f)
+PY
+label="P: the judge reads the reviewer's review.md verbatim"; check python3 -I - "$R/plain-one" "$CTL/judge.log" <<'PY'
+import json, os, sys
+d, jlog = sys.argv[1:]
+keys = json.load(open(f'{d}/keys.json'))
+rows = [json.loads(l) for l in open(jlog)]
+for r in rows:
+    key = r['branch'][len('sbx-lkml-judge-'):]
+    unit = keys[key]['unit']
+    kept = open(f'{d}/replays/{unit}/review.md').read()
+    assert open(os.path.join(r['ev'], 'review.md')).read() == kept and kept.startswith('From: not-a-header\n'), r
+    assert r['argv'][r['argv'].index('--harness') + 1] == 'claude' and r['argv'][r['argv'].index('--model') + 1] == 'claude-judge-model'
+    assert sorted(os.listdir(r['ev'])) == ['defects.md', 'review.md', 'rubric.md'], r
+PY
+label='P: harvest records exit code, wall time, cost (null for codex) and tokens'; check python3 -I - "$R/plain-one/state/replay" "$ARM_A" "$ARM_B" <<'PY'
+import json, os, sys
+d, arm_a, arm_b = sys.argv[1:]
+for fn in os.listdir(d):
+    st = json.load(open(os.path.join(d, fn)))
+    r = st['result']
+    _, arm, rep = fn[:-5].split('.')
+    assert st['status'] == 'done' and r['exit_code'] == 0 and r['watcher_exit'] == 0, st
+    s = r['summary']
+    assert s['duration_s'] == 100 + int(rep) and s['tokens'] == {'input_tokens': 1000, 'output_tokens': 200}, s
+    assert s['cost_usd'] == (2.5 if arm == arm_a else None), s
+    assert 'inflight' not in st, st
+PY
+label='P: fork-sandbox status --json was asked once per review run'; check test "$(count "$CTL/status.log")" -eq 8
+label='P: results.md written, settled report-only'; check bash -c "[[ -f '$R/plain-one/results.md' ]] && grep -q '\"verdict\": \"REPORT-ONLY\"' '$R/plain-one/settled.json'"
+label='P: review and judge run dirs removed'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
+label='P: every fetched review and judge branch deleted'; check no_runner_branches
+label='P: status counts reviews'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q 'plain-one: reviews 8 done 0 running 0 failed 0 pending of 8; judges 8 done'"
+
+# ---- scenario Q: per-arm prompts, a codex default model, retries ------------
+world q
+mkplain "$R/queue/q.yaml" plain-two 2
+sed -i -e '/^review_prompt:/d' -e "s|effort: high}|effort: high, review_prompt: $tmp/review-prompt.md}|" \
+    -e "s|model: codex-model-y, codex_args: \"-c reasoning=high\"}|review_prompt: $tmp/review-prompt-b.md}|" "$R/queue/q.yaml"
+setplain '["caught","caught"]' '["caught","caught"]'
+printf '{"esc1.%s.1": {"until_attempt": 1, "mode": "noreview"}, "ctl1.%s.2": {"until_attempt": 99, "mode": "empty"}}\n' "$ARM_A" "$ARM_B" > "$CTL/review-fail.json"
+runit run > "$R/run.out" 2>&1; rc=$?
+label='Q: run exits 0'; check test "$rc" -eq 0
+label="Q: each arm's reviews carry that arm's own rendered prompt"; check python3 -I - "$CTL/review.log" "$head_sha" "$sha" "$ARM_A" <<'PY'
+import json, sys
+log, head, base, arm_a = sys.argv[1:]
+for r in (json.loads(l) for l in open(log)):
+    arm = r['unit'].split('.')[1]
+    if arm == arm_a:
+        assert r['handoff'] == f"Review the change {base}..{head}. Write outbox/review.md.\n", r
+    else:
+        assert r['handoff'] == f"Second prompt: read {base}..{head} closely, then write outbox/review.md.\n", r
+PY
+label='Q: a codex arm without a model is launched with no --model'; check python3 -I - "$CTL/review.log" "$ARM_A" <<'PY'
+import json, sys
+log, arm_a = sys.argv[1:]
+rows = [json.loads(l) for l in open(log)]
+for r in rows:
+    a = r['argv']
+    if r['unit'].split('.')[1] == arm_a:
+        assert a[a.index('--model') + 1] == 'claude-model-x', a
+    else:
+        assert a[a.index('--harness') + 1] == 'codex' and '--model' not in a, a
+PY
+label='Q: a run without review.md is retried on a fresh branch and then counts'; check python3 -I - "$R/plain-two/state/replay/esc1.$ARM_A.1.json" "$CTL/review.log" "esc1.$ARM_A.1" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+rows = [json.loads(l) for l in open(sys.argv[2]) if json.loads(l)['unit'] == sys.argv[3]]
+assert [r['attempt'] for r in rows] == [1, 2] and rows[1]['branch'].endswith('-r2'), rows
+assert st['status'] == 'done' and st['reasons'] == ['reviewer wrote no review.md'], st
+assert [c['notes'] for c in st['cleanup']] == [['run dir removed', 'branch deleted']] * 2, st
+PY
+label='Q: an empty review.md every time fails the unit after its retries, never judged'; check python3 -I - "$R/plain-two" "ctl1.$ARM_B.2" "$CTL/review.log" "$CTL/judge.log" <<'PY'
+import json, sys
+d, unit, rlog, jlog = sys.argv[1:]
+st = json.load(open(f'{d}/state/replay/{unit}.json'))
+assert st['status'] == 'failed' and len(st['reasons']) == 3, st
+assert sum(1 for l in open(rlog) if json.loads(l)['unit'] == unit) == 3
+keys = json.load(open(f'{d}/keys.json'))
+judged = {keys[json.loads(l)['branch'][len('sbx-lkml-judge-'):]]['unit'] for l in open(jlog)}
+assert unit not in judged and len(judged) == 7, judged
+PY
+label='Q: every run dir and branch cleaned up, the failed ones too'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
+label='Q: no runner branch left'; check no_runner_branches
+
+# ---- scenario R: stop and restart a plain review mid-run -------------------
+world r
+mkplain "$R/queue/r.yaml" plain-three 2
+sed -i '/^seed:/a replay_retries: 0' "$R/queue/r.yaml"
+setplain '["caught","caught"]' '["missed","missed"]'
+printf 'replay_concurrency: 2\n' >> "$R/runner.yaml"; sed -i '0,/^replay_concurrency: 4$/{/^replay_concurrency: 4$/d}' "$R/runner.yaml"
+printf '1.5\n' > "$CTL/review-detach.json"
+python3 -I "$exp_py" --root "$R" run > "$R/run1.out" 2>&1 &
+pid=$!
+for _ in $(seq 1 300); do [[ $(count "$CTL/review.log") -ge 4 ]] && break; sleep 0.05; done
+kill -TERM "$pid"; wait "$pid"; rc=$?
+label='R: the stopped runner exits non-zero'; check test "$rc" -ne 0
+python3 -I - "$R/plain-three/state/replay" > "$CTL/r-states.txt" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+for fn in sorted(os.listdir(d)):
+    st = json.load(open(os.path.join(d, fn)))
+    print(fn[:-5], st['status'], 'inflight' if st.get('inflight') else '-')
+PY
+label='R: some reviews were done, others in flight with their run recorded, none failed'; check bash -c "grep -q ' done -\$' '$CTL/r-states.txt' && grep -q ' pending inflight\$' '$CTL/r-states.txt' && ! grep -q failed '$CTL/r-states.txt'"
+inflight_n=$(grep -c ' pending inflight$' "$CTL/r-states.txt")
+launched_before=$(count "$CTL/review.log")
+sleep 2                                       # the runs in flight finish while the runner is down
+runit run > "$R/run2.out" 2>&1; rc=$?
+label='R: the restart exits 0 with every review and judge done'; check bash -c "[[ $rc -eq 0 ]] && python3 -I '$exp_py' --root '$R' status | grep -q 'reviews 8 done 0 running 0 failed 0 pending of 8; judges 8 done'"
+label='R: no review ran twice'; check python3 -I - "$CTL/review.log" <<'PY'
+import collections, json, sys
+n = collections.Counter(json.loads(l)['unit'] for l in open(sys.argv[1]))
+assert len(n) == 8 and set(n.values()) == {1}, n
+PY
+label='R: the restart harvested every review in flight'; check test "$(grep -c 'resumed: harvesting the run already in flight' "$R/run2.out")" -eq "$inflight_n" -a "$launched_before" -ge 4
+label='R: run dirs and branches cleaned up after the restart'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
+label='R: no runner branch left'; check no_runner_branches
 
 # ---- scenario J: a root outside the scratch root ------------------------
 # fork-sandbox run (and fs-stub) takes judge evidence and handoffs only from

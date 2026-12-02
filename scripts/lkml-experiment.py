@@ -274,9 +274,21 @@ SPEC_KEYS = ("name", "seat", "project", "reps", "model", "thinking", "timeout",
              "control_arm", "test_arm", "cases", "rubric", "judge_model",
              "judge_prompt", "bar", "seed", "replay_concurrency",
              "judge_concurrency", "launch_interval", "replay_retries",
-             "judge_retries", "allow_unmapped_k8s_model", "review_target_mode")
+             "judge_retries", "allow_unmapped_k8s_model", "review_target_mode",
+             "review_prompt")
 CASE_KEYS = ("id", "kind", "export", "cut", "attachments_dir",
-             "allow_missing_attachments", "defects", "review_sha", "session", "context")
+             "allow_missing_attachments", "defects", "review_sha", "session", "context",
+             "base_sha", "cover")
+# mode plain-review: one ordinary fork-sandbox review of base..head per unit,
+# no seat, no thread. The keys that only mean something to a replay are
+# refused there, so a spec mixed up between the two fails loudly.
+PLAIN = "plain-review"
+REPLAY_ONLY_KEYS = ("seat", "fork_sandbox", "k8s", "review_target_mode", "thinking",
+                    "model", "claude_credentials", "allow_unmapped_k8s_model",
+                    "control_arm", "test_arm")
+PLAIN_CASE_KEYS = ("id", "kind", "review_sha", "base_sha", "defects", "cover")
+PLAIN_ONLY_CASE_KEYS = ("base_sha", "cover")
+PLAIN_ARM_KEYS = ("harness", "model", "effort", "codex_args", "review_prompt")
 SESSION_KEYS = ("transcript", "id", "cut", "live_cli_version", "previous_target")
 
 
@@ -300,6 +312,75 @@ def first_error_line(text):
         if line.startswith("Error:"):
             return line[:200]
     return ""
+
+
+def check_plain_arms(arms, spec, errors, path_of):
+    """mode plain-review: an arm is a reviewer, a harness and a model."""
+    if not isinstance(arms, dict) or not arms:
+        errors.append("arms: at least one arm (a reviewer: harness and model)")
+        return
+    for label, a in arms.items():
+        if not isinstance(label, str) or not IDENT.match(label):
+            errors.append(f"arms.{label}: label must be letters, digits, '_' or '-'")
+            continue
+        where = f"arms.{label}"
+        if not isinstance(a, dict):
+            errors.append(f"{where}: a mapping with harness and model")
+            continue
+        for k in a:
+            if k not in PLAIN_ARM_KEYS:
+                errors.append(f"{where}.{k}: " + ("a replay key; mode plain-review does not take it"
+                                                  if k.startswith("personas_") else "unknown key"))
+        harness = a.get("harness")
+        if harness not in ("claude", "codex"):
+            errors.append(f"{where}.harness: claude or codex")
+        # A codex arm may leave its model unset: it then runs on the
+        # account's default, which a pinned model can be refused in favour of.
+        model = a.get("model")
+        if model is None and harness == "codex":
+            pass
+        elif not isinstance(model, str) or not model.strip():
+            errors.append(f"{where}.model: " + ("required for harness claude" if model is None
+                                                else "a non-empty string"))
+        entry = {"harness": harness, "model": model, "effort": None, "codex_args": None,
+                 "review_prompt": None}
+        if a.get("review_prompt") is not None:
+            # This arm's own prompt, over the spec-level one.
+            entry["review_prompt"] = path_of(a["review_prompt"], f"{where}.review_prompt")
+        for k, owner in (("effort", "claude"), ("codex_args", "codex")):
+            if a.get(k) is None:
+                continue
+            if harness != owner:
+                errors.append(f"{where}.{k}: only for harness {owner}")
+            elif not isinstance(a[k], str) or not a[k].strip():
+                errors.append(f"{where}.{k}: a non-empty string")
+            else:
+                entry[k] = a[k]
+        spec["arms"][label] = entry
+
+
+def check_plain_case(c, case, where, project, path_of, errors):
+    """mode plain-review: a case is a commit range and, optionally, a cover."""
+    case.update(base_sha=None, cover=None, context=None, export=None, cut=None, source_thread=None)
+    shas = {}
+    for k in ("review_sha", "base_sha"):
+        v = c.get(k)
+        if not (isinstance(v, str) and SHA40.match(v)):
+            errors.append(f"{where}.{k}: required, a full 40-hex commit")
+        elif project and git(project, "cat-file", "-e", f"{v}^{{commit}}").returncode != 0:
+            errors.append(f"{where}.{k}: {v[:12]} is not in the project")
+        else:
+            shas[k] = v
+    if len(shas) == 2:
+        if shas["base_sha"] == shas["review_sha"]:
+            errors.append(f"{where}: base_sha equals review_sha; there is nothing to review")
+        elif git(project, "merge-base", "--is-ancestor", shas["base_sha"], shas["review_sha"]).returncode != 0:
+            errors.append(f"{where}: base_sha {shas['base_sha'][:12]} is not an ancestor of "
+                          f"review_sha {shas['review_sha'][:12]}")
+        else:
+            case["review_sha"], case["base_sha"] = shas["review_sha"], shas["base_sha"]
+    if c.get("cover") is not None:
+        case["cover"] = path_of(c["cover"], f"{where}.cover")
 
 
 def validate_spec(spec_path, cfg, deep=True):
@@ -337,18 +418,29 @@ def validate_spec(spec_path, cfg, deep=True):
         return v
 
     spec = {}
+    mode = raw.get("mode")
+    plain = mode == PLAIN
+    if plain:
+        for k in REPLAY_ONLY_KEYS:
+            if k in raw:
+                errors.append(f"{k}: a replay key; mode {PLAIN} does not take it")
+    elif "review_prompt" in raw:
+        errors.append(f"review_prompt: only with mode {PLAIN}")
     name = raw.get("name")
     if not isinstance(name, str) or not NAME.match(name):
         errors.append("name: required, letters, digits, '.', '_' or '-'")
     spec["name"] = name
     seat = raw.get("seat")
-    if not isinstance(seat, str) or not re.match(r"^[a-z][a-z0-9-]*$", seat):
+    if not plain and (not isinstance(seat, str) or not re.match(r"^[a-z][a-z0-9-]*$", seat)):
         errors.append("seat: required, lowercase letters, digits and '-'")
-    spec["seat"] = seat
+    spec["seat"] = None if plain else seat
     spec["project"] = path_of(raw.get("project"), "project", "dir")
     reps = pos_int("reps", 5)
     spec["reps"] = reps if isinstance(reps, int) else 5
     for key in ("model", "thinking", "judge_model"):
+        if plain and key != "judge_model":
+            spec[key] = None
+            continue
         if not isinstance(raw.get(key), str) or not raw.get(key).strip():
             errors.append(f"{key}: required")
         spec[key] = raw.get(key)
@@ -364,9 +456,8 @@ def validate_spec(spec_path, cfg, deep=True):
     spec["judge_retries"] = pos_int("judge_retries", 2, allow_zero=True)
     spec["allow_unmapped_k8s_model"] = bool(raw.get("allow_unmapped_k8s_model", False))
 
-    mode = raw.get("mode")
-    if mode not in ("k8s", "host"):
-        errors.append("mode: must be k8s or host")
+    if mode not in ("k8s", "host", PLAIN):
+        errors.append(f"mode: must be k8s, host or {PLAIN}")
     spec["mode"] = mode
     spec["k8s"] = None
     if mode == "k8s":
@@ -384,13 +475,13 @@ def validate_spec(spec_path, cfg, deep=True):
     # The live seat's review-target mode, stated, never inferred: a `sets`
     # (author) seat is handed the thread's upstream head only on a k8s wake,
     # so lkml-replay.sh refuses it on the host.
-    rtm = raw.get("review_target_mode", "follow")
+    rtm = "follow" if plain else raw.get("review_target_mode", "follow")
     if rtm not in ("follow", "sets"):
         errors.append("review_target_mode: must be follow or sets")
     elif rtm == "sets" and mode != "k8s":
         errors.append("review_target_mode: sets needs mode k8s")
     spec["review_target_mode"] = rtm
-    fs = raw.get("fork_sandbox")
+    fs = None if plain else raw.get("fork_sandbox")
     spec["fork_sandbox"] = None
     if fs is not None:
         if not isinstance(fs, dict) or set(fs) - {"dir", "ref"}:
@@ -401,13 +492,15 @@ def validate_spec(spec_path, cfg, deep=True):
             if ref is not None and not (isinstance(ref, str) and SHA40.match(ref)):
                 errors.append("fork_sandbox.ref: a full 40-hex commit")
             spec["fork_sandbox"] = {"dir": d, "ref": ref}
-    cred = raw.get("claude_credentials")
+    cred = None if plain else raw.get("claude_credentials")
     spec["claude_credentials"] = path_of(cred, "claude_credentials") if cred else None
 
     # arms
     arms = raw.get("arms")
     spec["arms"] = {}
-    if not isinstance(arms, dict) or len(arms) < 2:
+    if plain:
+        check_plain_arms(arms, spec, errors, path_of)
+    elif not isinstance(arms, dict) or len(arms) < 2:
         errors.append("arms: at least two arms (a control and a test)")
     else:
         for label, a in arms.items():
@@ -427,11 +520,36 @@ def validate_spec(spec_path, cfg, deep=True):
             spec["arms"][label] = entry
     for key in ("control_arm", "test_arm"):
         v = raw.get(key)
-        if v not in (arms or {}):
+        if not plain and v not in (arms if isinstance(arms, dict) else {}):
             errors.append(f"{key}: must name one of the arms")
-        spec[key] = v
-    if raw.get("control_arm") is not None and raw.get("control_arm") == raw.get("test_arm"):
+        spec[key] = None if plain else v
+    if not plain and raw.get("control_arm") is not None and raw.get("control_arm") == raw.get("test_arm"):
         errors.append("control_arm and test_arm must differ")
+    # The plain reviewer's handoff: {base} and {head} become the case's shas.
+    # An arm's own review_prompt overrides the spec's; every arm needs one,
+    # and every prompt an arm actually uses must carry both placeholders.
+    spec["review_prompt"] = None
+    if plain:
+        if raw.get("review_prompt") is not None:
+            spec["review_prompt"] = path_of(raw["review_prompt"], "review_prompt")
+        checked = set()
+        for label, a in spec["arms"].items():
+            if a["review_prompt"] is None and isinstance(arms, dict) and \
+                    isinstance(arms.get(label), dict) and arms[label].get("review_prompt") is not None:
+                continue            # its own prompt was refused above
+            if a["review_prompt"] is None:
+                if raw.get("review_prompt") is None:
+                    errors.append(f"arms.{label}: no review_prompt, its own or the spec's")
+                    continue
+                a["review_prompt"] = spec["review_prompt"]
+            rp = a["review_prompt"]
+            if rp is None or rp in checked:
+                continue
+            checked.add(rp)
+            text = open(rp, encoding="utf-8", errors="replace").read()
+            for ph in ("{base}", "{head}"):
+                if ph not in text:
+                    errors.append(f"review_prompt: {rp} has no {ph} placeholder")
 
     # rubric, judge prompt, bar
     spec["rubric"] = path_of(raw.get("rubric"), "rubric")
@@ -439,7 +557,12 @@ def validate_spec(spec_path, cfg, deep=True):
     spec["judge_prompt"] = path_of(jp, "judge_prompt") if jp else DEFAULT_JUDGE_PROMPT
     if not jp and not os.path.isfile(DEFAULT_JUDGE_PROMPT):
         errors.append(f"judge prompt missing: {DEFAULT_JUDGE_PROMPT}")
-    if "bar" in raw and raw["bar"] is not None:
+    if plain:
+        if raw.get("bar") is not None:
+            errors.append(f"bar: mode {PLAIN} takes no bar yet")
+        spec["bar"] = None
+        spec["bar_source"] = "default"
+    elif "bar" in raw and raw["bar"] is not None:
         check_bar(raw["bar"], spec["reps"], errors)
         spec["bar"] = dict(raw["bar"]) if isinstance(raw["bar"], dict) else None
         spec["bar_source"] = "spec"
@@ -468,6 +591,11 @@ def validate_spec(spec_path, cfg, deep=True):
             errors.append(f"{where}.id: letters, digits, '_' or '-'")
             continue
         where = f"case {cid}"
+        for k in c:
+            if plain and k in CASE_KEYS and k not in PLAIN_CASE_KEYS:
+                errors.append(f"{where}.{k}: a replay key; mode {PLAIN} does not take it")
+            elif not plain and k in PLAIN_ONLY_CASE_KEYS:
+                errors.append(f"{where}.{k}: only with mode {PLAIN}")
         if cid in seen_ids:
             errors.append(f"{where}: duplicate id")
         seen_ids.add(cid)
@@ -477,17 +605,6 @@ def validate_spec(spec_path, cfg, deep=True):
         case = {"id": cid, "kind": kind, "defect_ids": [], "defects": None,
                 "attachments_dir": None, "allow_missing_attachments": bool(c.get("allow_missing_attachments", False)),
                 "session": None, "review_sha": None}
-        case["export"] = path_of(c.get("export"), f"{where}.export")
-        cut = c.get("cut")
-        if not isinstance(cut, int) or isinstance(cut, bool) or cut < 1:
-            errors.append(f"{where}.cut: a positive integer")
-        case["cut"] = cut
-        if c.get("attachments_dir"):
-            case["attachments_dir"] = path_of(c["attachments_dir"], f"{where}.attachments_dir", "dir")
-        # The thread as it stood at the cut, for the judge to check the
-        # review's claims about the discussion against. Per case, so every
-        # arm's judge reads the same bytes.
-        case["context"] = path_of(c["context"], f"{where}.context") if c.get("context") is not None else None
         if kind == "escape":
             case["defects"] = path_of(c.get("defects"), f"{where}.defects")
             if case["defects"]:
@@ -499,6 +616,21 @@ def validate_spec(spec_path, cfg, deep=True):
                 case["defect_ids"] = ids
         elif kind == "control" and c.get("defects"):
             errors.append(f"{where}.defects: a control case has none")
+        if plain:
+            check_plain_case(c, case, where, spec["project"], path_of, errors)
+            spec["cases"].append(case)
+            continue
+        case["export"] = path_of(c.get("export"), f"{where}.export")
+        cut = c.get("cut")
+        if not isinstance(cut, int) or isinstance(cut, bool) or cut < 1:
+            errors.append(f"{where}.cut: a positive integer")
+        case["cut"] = cut
+        if c.get("attachments_dir"):
+            case["attachments_dir"] = path_of(c["attachments_dir"], f"{where}.attachments_dir", "dir")
+        # The thread as it stood at the cut, for the judge to check the
+        # review's claims about the discussion against. Per case, so every
+        # arm's judge reads the same bytes.
+        case["context"] = path_of(c["context"], f"{where}.context") if c.get("context") is not None else None
         s = c.get("session")
         if s is not None:
             if not isinstance(s, dict) or set(s) - set(SESSION_KEYS):
@@ -553,15 +685,22 @@ def validate_spec(spec_path, cfg, deep=True):
     if cases and not any(c["kind"] == "escape" for c in spec["cases"]):
         errors.append("cases: the bar needs at least one escape case")
 
-    # leak check: no arm's personas ref in anything the judge reads
-    for path in [spec["rubric"]] + [c[k] for c in spec["cases"] for k in ("defects", "context") if c.get(k)]:
+    # leak check: no arm's personas ref in anything the judge reads. A plain
+    # review's arms have no ref; their labels must not appear, as a word, in
+    # anything the reviewer or the judge reads.
+    seen_by_units = [spec["rubric"]] + sorted({a["review_prompt"] for a in spec["arms"].values()
+                                               if a.get("review_prompt")}) + [
+        c[k] for c in spec["cases"] for k in ("defects", "context", "cover") if c.get(k)]
+    for path in seen_by_units:
         if path:
             text = open(path, encoding="utf-8", errors="replace").read()
             for label, a in spec["arms"].items():
-                if a["personas_ref"] in text:
+                if a.get("personas_ref") and a["personas_ref"] in text:
                     errors.append(f"{path}: names arm '{label}'s personas ref; the judge must not see it")
+                if plain and re.search(r"(?<![A-Za-z0-9_-])" + re.escape(label) + r"(?![A-Za-z0-9_-])", text):
+                    errors.append(f"{path}: names arm '{label}'; no reviewer or judge may see an arm label")
 
-    if deep and not errors:
+    if deep and not errors and not plain:
         errors.extend(prepare_check(spec, cfg))
     return (spec if not errors else None), errors
 
@@ -1050,6 +1189,10 @@ def prepare_evidence(exp, cfg, key, case):
     if case.get("context"):
         shutil.copyfile(case["context"], os.path.join(ev, "context.md"))
     uid = exp.keys[key]["unit"]
+    if exp.spec["mode"] == PLAIN:
+        # A plain review is the reviewer's own file: no mail headers to strip.
+        shutil.copyfile(exp.p("replays", uid, "review.md"), os.path.join(ev, "review.md"))
+        return ev
     with open(os.path.join(ev, "review.md"), "w") as f:
         f.write(review_body(exp.p("replays", uid, "reply.msg")))
     return ev
@@ -1069,6 +1212,44 @@ def harvest_judge(exp, key, case, run_dir):
     return reason
 
 
+def watch_run(argv, stop, kill_after, on_run_dir):
+    """Run one `fork-sandbox run --wait`. It prints the run dir before it
+    waits; on_run_dir(run_dir) records it at once. Returns (exit, run_dir)."""
+    run_dir = None
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True)
+    stop.children.add(proc)
+    timer = threading.Timer(kill_after, proc.kill)
+    timer.daemon = True
+    timer.start()
+    try:
+        for line in proc.stdout:
+            m = re.match(r"^  run dir:  (.+)$", line.rstrip("\n"))
+            if m and run_dir is None:
+                run_dir = m.group(1).strip()
+                on_run_dir(run_dir)
+        proc.wait()
+    finally:
+        timer.cancel()
+        stop.children.discard(proc)
+    return proc.returncode, run_dir
+
+
+def await_run(run_dir, stop, timeout, poll, what):
+    """Wait for a run an earlier runner launched to write its exit-code.
+    None when it has, else why not. Never launches anything."""
+    deadline = time.monotonic() + timeout
+    while not os.path.isfile(os.path.join(run_dir, "exit-code")):
+        if not os.path.isdir(run_dir):
+            return f"{what} run in flight was lost"
+        if stop.requested:
+            return "interrupted while harvesting"
+        if time.monotonic() > deadline:
+            return f"{what} run in flight did not finish"
+        time.sleep(max(poll, 0.05))
+    return None
+
+
 def run_judge(exp, cfg, key, launch, handoff, stop, on_run_dir):
     """One judge launch. `fork-sandbox run --wait` prints the run dir before it
     waits; on_run_dir(run_dir) records it at once, so a runner stopped while
@@ -1086,25 +1267,10 @@ def run_judge(exp, cfg, key, launch, handoff, stop, on_run_dir):
         spec["project"], handoff]
     result = {"attempt": launch, "branch": branch}
     reason = None
-    run_dir = None
     try:
-        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, text=True)
-        stop.children.add(proc)
-        timer = threading.Timer(cfg["judge_wait_timeout"] + 600, proc.kill)
-        timer.daemon = True
-        timer.start()
-        try:
-            for line in proc.stdout:
-                m = re.match(r"^  run dir:  (.+)$", line.rstrip("\n"))
-                if m and run_dir is None:
-                    run_dir = m.group(1).strip()
-                    on_run_dir(run_dir, branch)
-            proc.wait()
-        finally:
-            timer.cancel()
-            stop.children.discard(proc)
-        result["exit_code"] = proc.returncode
+        rc, run_dir = watch_run(argv, stop, cfg["judge_wait_timeout"] + 600,
+                                lambda rd: on_run_dir(rd, branch))
+        result["exit_code"] = rc
         result["run_dir"] = run_dir
         if stop.requested and run_dir and not os.path.isfile(os.path.join(run_dir, "exit-code")):
             # The stop cut the watcher short of a run still going; whatever
@@ -1126,22 +1292,147 @@ def resume_judge(exp, cfg, key, inflight, stop):
     run_dir = inflight["run_dir"]
     result = {"attempt": inflight.get("launch"), "branch": inflight.get("branch"),
               "run_dir": run_dir, "resumed": True}
-    reason = None
-    deadline = time.monotonic() + cfg["judge_wait_timeout"]
-    while not os.path.isfile(os.path.join(run_dir, "exit-code")):
-        if not os.path.isdir(run_dir):
-            reason = "judge run in flight was lost"
-            break
-        if stop.requested:
-            reason = "interrupted while harvesting"
-            break
-        if time.monotonic() > deadline:
-            reason = "judge run in flight did not finish"
-            break
-        time.sleep(max(cfg["poll_interval"], 0.05))
+    reason = await_run(run_dir, stop, cfg["judge_wait_timeout"], cfg["poll_interval"], "judge")
     if reason is None:
         try:
             reason = harvest_judge(exp, key, case, run_dir)
+        except Exception as e:
+            reason = f"runner error: {type(e).__name__}"
+    result["reason"] = reason
+    result["valid"] = reason is None
+    return result
+
+
+# ---- plain review unit (mode plain-review) --------------------------------------
+
+def review_dir(cfg, *parts):
+    return os.path.join(cfg["work_root"], "review", *parts)
+
+
+def stage_review(exp, cfg, key, case, arm):
+    """The reviewer's handoff, the arm's prompt rendered for the case, and
+    its attach dir holding only pr.md (none without a cover). Both are named
+    by the blind key, never the arm."""
+    d = review_dir(cfg, key)
+    if os.path.isdir(d):
+        safe_rmtree(d, cfg["work_root"])
+    os.makedirs(d)
+    text = open(exp.spec["arms"][arm]["review_prompt"], encoding="utf-8", errors="replace").read()
+    text = text.replace("{base}", case["base_sha"]).replace("{head}", case["review_sha"])
+    handoff = os.path.join(d, "handoff.md")
+    with open(handoff, "w", encoding="utf-8") as f:
+        f.write(text)
+    attach = None
+    if case.get("cover"):
+        attach = os.path.join(d, "attach")
+        os.makedirs(attach)
+        shutil.copyfile(case["cover"], os.path.join(attach, "pr.md"))
+    return handoff, attach
+
+
+def producer_argv(cfg, spec, case, arm, branch, handoff, attach):
+    a = spec["arms"][arm]
+    argv = argv_of(cfg["fork_sandbox_cmd"]) + [
+        "run", "--wait", "--wait-timeout", str(int(spec["timeout"])),
+        "--harness", a["harness"]]
+    if a.get("model") is not None:
+        argv += ["--model", a["model"]]
+    if a.get("effort"):
+        argv += ["--effort", a["effort"]]
+    if a.get("codex_args"):
+        argv += ["--codex-args", a["codex_args"]]
+    argv += ["--branch", branch, "--checkout", case["review_sha"], "--no-services"]
+    if attach:
+        argv += ["--attach-dir", attach]
+    return argv + [spec["project"], handoff]
+
+
+def number(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def run_status(cfg, run_dir):
+    """`fork-sandbox status --json <run-dir>`: the run's summary, or None."""
+    try:
+        r = subprocess.run(argv_of(cfg["fork_sandbox_cmd"]) + ["status", "--json", run_dir],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+        data = json.loads(r.stdout) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def harvest_producer(exp, cfg, uid, run_dir):
+    """Copy a finished reviewer run's review.md out of its outbox and record
+    its exit code, wall time and cost. Returns (reason or None, fields)."""
+    info = {"exit_code": None, "summary": {}}
+    try:
+        info["exit_code"] = int(open(os.path.join(run_dir, "exit-code")).read().strip())
+    except (OSError, ValueError):
+        pass
+    st = run_status(cfg, run_dir)
+    if st is None:
+        info["status"] = "unavailable"
+    else:
+        usage = st.get("usage") if isinstance(st.get("usage"), dict) else {}
+        tokens = {k: v for k, v in usage.items() if k.endswith("_tokens") and number(v) is not None}
+        info["summary"] = {"cost_usd": number(st.get("cost_usd")),
+                           "total_cost_usd": number(st.get("total_cost_usd")),
+                           "duration_s": number(st.get("duration_seconds")),
+                           "tokens": tokens or None}
+        if info["exit_code"] is None:
+            info["exit_code"] = number(st.get("exit_code"))
+    review = os.path.join(run_dir, "outbox", "review.md")
+    if not os.path.isfile(review) or os.path.getsize(review) == 0:
+        return "reviewer wrote no review.md", info
+    out = exp.p("replays", uid)
+    os.makedirs(out, exist_ok=True)
+    shutil.copyfile(review, os.path.join(out, "review.md"))
+    return None, info
+
+
+def run_producer(exp, cfg, uid, launch, stop, on_run_dir):
+    """One plain review: a single `fork-sandbox run --wait` of the arm's
+    harness and model at the case's head, handed the rendered review prompt.
+    Its run dir is recorded the moment it is printed, as for a judge, so a
+    restart harvests a run the stopped runner was watching."""
+    spec = exp.spec
+    cid, arm, _rep = uid.split(".")
+    case = exp.case(cid)
+    key = exp.key_of(uid)
+    branch = f"sbx-lkml-review-{key}" + (f"-r{launch}" if launch > 1 else "")
+    result = {"attempt": launch, "branch": branch}
+    reason = None
+    try:
+        handoff, attach = stage_review(exp, cfg, key, case, arm)
+        argv = producer_argv(cfg, spec, case, arm, branch, handoff, attach)
+        rc, run_dir = watch_run(argv, stop, spec["timeout"] + 600, lambda rd: on_run_dir(rd, branch))
+        result["watcher_exit"] = rc
+        result["run_dir"] = run_dir
+        if run_dir is None:
+            reason = f"fork-sandbox run printed no run dir (exited {rc})"
+        elif stop.requested and not os.path.isfile(os.path.join(run_dir, "exit-code")):
+            reason = "interrupted before the review run finished"
+        else:
+            reason, info = harvest_producer(exp, cfg, uid, run_dir)
+            result.update(info)
+    except Exception as e:
+        reason = f"runner error: {type(e).__name__}"
+    result["reason"] = reason
+    result["valid"] = reason is None
+    return result
+
+
+def resume_producer(exp, cfg, uid, inflight, stop):
+    """Harvest a review run an earlier runner launched but stopped watching."""
+    run_dir = inflight["run_dir"]
+    result = {"attempt": inflight.get("launch"), "branch": inflight.get("branch"),
+              "run_dir": run_dir, "resumed": True}
+    reason = await_run(run_dir, stop, exp.spec["timeout"], cfg["poll_interval"], "review")
+    if reason is None:
+        try:
+            reason, info = harvest_producer(exp, cfg, uid, run_dir)
+            result.update(info)
         except Exception as e:
             reason = f"runner error: {type(e).__name__}"
     result["reason"] = reason
@@ -1178,6 +1469,8 @@ def collect(exp):
 def evaluate(exp):
     """The bar, evaluated mechanically. Returns (verdict, lines, table data)."""
     spec = exp.spec
+    if spec["mode"] == PLAIN:
+        return evaluate_plain(exp)
     bar = spec["bar"]
     reps_n = spec["reps"]
     cells, failures = collect(exp)
@@ -1246,17 +1539,29 @@ def evaluate(exp):
     return verdict, lines, cells, failures
 
 
+def evaluate_plain(exp):
+    """mode plain-review: no bar to pass or fail."""
+    cells, failures = collect(exp)
+    return "REPORT-ONLY", [], cells, failures
+
+
 def render_report(exp):
     spec = exp.spec
     verdict, lines, cells, failures = evaluate(exp)
     arms = list(spec["arms"])
     reps_n = spec["reps"]
+    if spec["mode"] == PLAIN:
+        intro = (f"Plain review of each case's base..head, {reps_n} reps per arm, judge model "
+                 f"`{spec['judge_model']}`. Arms: "
+                 + "; ".join(f"`{k}` {a['harness']} `{a['model'] or 'account default'}`"
+                             for k, a in spec["arms"].items()) + ".")
+    else:
+        intro = (f"Seat `{spec['seat']}`, {reps_n} reps per arm, replay model `{spec['model']}` "
+                 f"({spec['mode']}), judge model `{spec['judge_model']}`. "
+                 f"Control arm `{spec['control_arm']}`, test arm `{spec['test_arm']}`. "
+                 f"Bar source: {spec.get('bar_source', 'spec')}.")
     out = [f"# Experiment {spec['name']}", "",
-           f"Verdict: **{verdict}**", "",
-           f"Seat `{spec['seat']}`, {reps_n} reps per arm, replay model `{spec['model']}` "
-           f"({spec['mode']}), judge model `{spec['judge_model']}`. "
-           f"Control arm `{spec['control_arm']}`, test arm `{spec['test_arm']}`. "
-           f"Bar source: {spec.get('bar_source', 'spec')}.", "",
+           f"Verdict: **{verdict}**", "", intro, "",
            "## Bar", ""] + lines + ["", "## Defects caught / partly / missed (of reps)", "",
                                       "| case | defect | " + " | ".join(arms) + " |",
                                       "|---|---|" + "---|" * len(arms)]
@@ -1467,20 +1772,26 @@ class Runner:
             if kind == "replay":
                 st = exp.replay_state(ident)
                 reasons = st.get("reasons", [])
+                what = "review" if exp.spec["mode"] == PLAIN else "replay"
                 if interrupted:
                     st["status"] = "pending"
-                    log(f"replay {name}/{ident} interrupted by the stop; stays pending")
-                elif result["valid"]:
+                    log(f"{what} {name}/{ident} interrupted by the stop; stays pending"
+                        + (" (its run is harvested on restart)" if st.get("inflight") else ""))
+                    exp.save_replay(ident, st)
+                    continue
+                st.pop("inflight", None)
+                if result["valid"]:
                     st.update(status="done", result=result)
-                    log(f"replay {name}/{ident} done (attempt {result['attempt']})")
+                    log(f"{what} {name}/{ident} done (attempt {result['attempt']})")
                 else:
                     reasons.append(result["reason"])
                     st["reasons"] = reasons
                     limit = exp.spec["replay_retries"]
                     st["status"] = "failed" if len(reasons) > limit else "pending"
-                    log(f"replay {name}/{ident} invalid: {result['reason']}"
+                    log(f"{what} {name}/{ident} invalid: {result['reason']}"
                         + (" -- giving up" if st["status"] == "failed" else " -- will retry"))
                 exp.save_replay(ident, st)
+                self.cleanup(exp, what, ident, result, exp.save_replay, exp.replay_state)
             else:
                 st = exp.judge_state(ident)
                 reasons = st.get("reasons", [])
@@ -1591,6 +1902,18 @@ class Runner:
             cap = min(self.replay_conc, exp.spec["replay_concurrency"] or self.replay_conc)
             if self.running("replay") >= self.replay_conc or self.running("replay", exp.name) >= cap:
                 continue
+            plain = exp.spec["mode"] == PLAIN
+            inflight = exp.replay_state(uid).get("inflight") if plain else None
+            if inflight:
+                # An earlier runner launched this review and stopped watching
+                # it; the run may still be going. Harvest it, never relaunch.
+                st = exp.replay_state(uid)
+                st.update(status="running", started=now())
+                exp.save_replay(uid, st)
+                log(f"review {exp.name}/{uid} resumed: harvesting the run already in flight")
+                self.spawn("replay", exp, uid, lambda e=exp, u=uid, i=inflight:
+                           resume_producer(e, self.cfg, u, i, self.stop))
+                continue
             interval = exp.spec["launch_interval"]
             if interval is None:
                 interval = self.cfg["launch_interval"]
@@ -1602,8 +1925,22 @@ class Runner:
             st = exp.replay_state(uid)
             attempt = len(st.get("reasons", [])) + 1
             st.update(status="running", started=now())
-            exp.save_replay(uid, st)
             self.last_launch = time.monotonic()
+            if plain:
+                launch_n = st.get("launches", 0) + 1
+                st["launches"] = launch_n
+                exp.save_replay(uid, st)
+                log(f"review {exp.name}/{uid} launched (attempt {attempt})")
+
+                def record(run_dir, branch, e=exp, u=uid, n=launch_n):
+                    cur = e.replay_state(u)
+                    cur["inflight"] = {"run_dir": run_dir, "branch": branch, "launch": n}
+                    e.save_replay(u, cur)
+
+                self.spawn("replay", exp, uid, lambda e=exp, u=uid, n=launch_n, r=record:
+                           run_producer(e, self.cfg, u, n, self.stop, r))
+                continue
+            exp.save_replay(uid, st)
             log(f"replay {exp.name}/{uid} launched (attempt {attempt})")
             self.spawn("replay", exp, uid, lambda e=exp, u=uid, a=attempt:
                        run_replay(e, self.cfg, u, a, self.stop))
@@ -1753,7 +2090,8 @@ def cmd_status(root, args):
                 j[js] += 1
         settled = read_json(exp.settled_marker())
         wait = (c["pending"] + j["pending"]) if (alive and paused) else 0
-        line = (f"{name}: replays {c['done']} done {c['running']} running {c['failed']} failed "
+        what = "reviews" if (exp.spec or {}).get("mode") == PLAIN else "replays"
+        line = (f"{name}: {what} {c['done']} done {c['running']} running {c['failed']} failed "
                 f"{c['pending']} pending of {sum(c.values())}; "
                 f"judges {j['done']} done {j['running']} running {j['failed']} failed {j['pending']} pending; "
                 f"waiting on quota {wait}")
