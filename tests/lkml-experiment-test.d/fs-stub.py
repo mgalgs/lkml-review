@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Stub for `fork-sandbox run` and `fork-sandbox status --json`.
+"""Stub for `fork-sandbox run`, `fork-sandbox status --json` and
+`fork-sandbox stop`.
 
 A run on a judge branch (sbx-lkml-judge-*) writes a canned score.json to
 its outbox; a run on a review branch (sbx-lkml-review-*) plays a plain
 reviewer and writes outbox/review.md (or not), plus a summary.json with a
-cost that `status --json` reports."""
+cost that `status --json` reports.
+
+It ends a run in the real runner's order: the runner's pid in <run-dir>/pid
+from the start, exit-code as soon as the agent is done, then the branch
+fetched back into the project, then summary.json last. run-tail.json
+(seconds) stretches the gap between exit-code and the rest, the window in
+which exit-code is on disk but the run is not over. Like the real
+`status --json`, a run dir with no summary.json yet gets a state-only
+stand-in and exit 0, not an error."""
 import hashlib
 import json
 import os
@@ -20,10 +29,40 @@ if a[0] == "status":
     with open(os.path.join(ctl, "status.log"), "a") as f:
         f.write(a[2] + "\n")
     summary = os.path.join(a[2], "summary.json")
-    if not os.path.isfile(summary) or os.path.exists(os.path.join(ctl, "status-fails")):
-        sys.stderr.write("Error: no summary.json yet\n")
+    if os.path.exists(os.path.join(ctl, "status-fails")):
+        sys.stderr.write("Error: cannot read the run\n")
         sys.exit(1)
+    if not os.path.isfile(summary):
+        state = "replied" if os.path.isfile(os.path.join(a[2], "exit-code")) else "working"
+        json.dump({"state": state, "branch": os.path.basename(a[2]),
+                   "reply_file": os.path.join(a[2], "outbox", "reply.md")}, sys.stdout)
+        sys.exit(0)
     sys.stdout.write(open(summary).read())
+    sys.exit(0)
+if a[0] == "stop":
+    # Like the real verb: end the runner, let its teardown write exit-code
+    # and summary.json, and return once it is gone.
+    run_dir = a[-1]
+    with open(os.path.join(ctl, "stop.log"), "a") as f:
+        f.write(run_dir + "\n")
+    pid = int(open(os.path.join(run_dir, "pid")).read())
+    try:
+        os.kill(pid, 9)
+    except ProcessLookupError:
+        pass
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    if not os.path.exists(os.path.join(run_dir, "exit-code")):
+        open(os.path.join(run_dir, "exit-code"), "w").write("143\n")
+    # The stopped run's teardown fetches its branch back, as a finished one's does.
+    run = json.load(open(os.path.join(run_dir, "stub-run.json")))
+    subprocess.run(["git", "-C", run["project"], "branch", "-f", "--", run["branch"], run["checkout"]],
+                   capture_output=True)
+    json.dump({"exit_code": 143, "end_reason": "stopped"}, open(os.path.join(run_dir, "summary.json"), "w"))
     sys.exit(0)
 assert a[0] == "run"
 
@@ -81,6 +120,8 @@ if os.path.exists(os.path.join(ctl, "rundir-base.json")):
     base = json.load(open(os.path.join(ctl, "rundir-base.json")))
 run_dir = os.path.join(base, branch)
 os.makedirs(os.path.join(run_dir, "outbox"))
+json.dump({"project": a[-2], "branch": branch, "checkout": opt("--checkout")},
+          open(os.path.join(run_dir, "stub-run.json"), "w"))
 print("starting")
 print(f"  run dir:  {run_dir}")
 sys.stdout.flush()
@@ -88,9 +129,22 @@ nofile = os.path.exists(os.path.join(ctl, "judge-nofile-always")) or (
     os.path.exists(os.path.join(ctl, "judge-nofile-first")) and not re.search(r"-r\d+$", branch))
 
 
+def write_pid():
+    open(os.path.join(run_dir, "pid"), "w").write(f"{os.getpid()}\n")
+
+
+def end_run(summary):
+    """The real runner's tail: exit-code first, then (after run-tail.json
+    seconds) the branch fetched back, then summary.json last."""
+    open(os.path.join(run_dir, "exit-code"), "w").write("0\n")
+    time.sleep(ctlfile("run-tail.json", 0))
+    fetch_branch()
+    json.dump(summary, open(os.path.join(run_dir, "summary.json"), "w"))
+
+
 def finish_review():
     """What a plain reviewer leaves behind: review.md (unless steered not
-    to), the run's summary.json, then exit-code."""
+    to), then the run's tail with a summary.json carrying its cost."""
     case, arm, rep = unit.split(".")
     rep = int(rep)
     fail = ctlfile("review-fail.json", {}).get(unit)
@@ -108,9 +162,7 @@ def finish_review():
     summary = {"exit_code": 0, "cost_usd": None if codex else 2.5,
                "total_cost_usd": None if codex else 2.5, "duration_seconds": 100 + rep,
                "usage": {"input_tokens": 1000, "output_tokens": 200}}
-    json.dump(summary, open(os.path.join(run_dir, "summary.json"), "w"))
-    fetch_branch()
-    open(os.path.join(run_dir, "exit-code"), "w").write("0\n")
+    end_run(summary)
 
 
 def fetch_branch():
@@ -124,7 +176,7 @@ def fetch_branch():
 
 
 def finish():
-    """What the judge run itself leaves behind: score files, then exit-code."""
+    """What the judge run itself leaves behind: score files, then the run's tail."""
     if reviewer:
         finish_review()
         return
@@ -140,14 +192,35 @@ def finish():
                  "other_blocking": [{"point": "p", "call": c, "raised_as": "blocking"} for c in blocking]}
         json.dump(score, open(os.path.join(run_dir, "outbox", "score.json"), "w"))
         open(os.path.join(run_dir, "outbox", "score.md"), "w").write("score\n")
-    fetch_branch()
-    open(os.path.join(run_dir, "exit-code"), "w").write("0\n")
+    end_run({"exit_code": 0})
+
+
+def detach_run():
+    """Fork the run off like the real launcher does; the child is the
+    runner, with its own pid in <run-dir>/pid. Returns in the child only."""
+    sys.stdout.flush()
+    child = os.fork()
+    if child == 0:
+        os.setsid()
+        # A detached run does not hold the watcher's stdout open.
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        write_pid()
+        return
+    while not os.path.exists(os.path.join(run_dir, "pid")):
+        time.sleep(0.01)
+    return child
 
 
 # review-unfinished.json: units whose first N attempts outlive the
-# launcher's --wait-timeout: it gives up, the run never writes exit-code.
+# launcher's --wait-timeout: it gives up (exit 124) and leaves the run going,
+# until something stops it.
 if reviewer and attempt <= ctlfile("review-unfinished.json", {}).get(unit, 0):
-    sys.exit(1)
+    if detach_run() is None:
+        time.sleep(3600)
+        os._exit(0)
+    sys.exit(124)
 
 # judge-detach.json / review-detach.json (seconds): like the real launcher,
 # the run is detached and outlives this watcher; the watcher waits for its
@@ -155,17 +228,13 @@ if reviewer and attempt <= ctlfile("review-unfinished.json", {}).get(unit, 0):
 detach = os.path.join(ctl, "review-detach.json" if reviewer else "judge-detach.json")
 if os.path.exists(detach):
     delay = json.load(open(detach))
-    sys.stdout.flush()
-    if os.fork() == 0:
-        os.setsid()
-        # A detached run does not hold the watcher's stdout open.
-        null = os.open(os.devnull, os.O_RDWR)
-        for fd in (0, 1, 2):
-            os.dup2(null, fd)
+    if detach_run() is None:
         time.sleep(delay)
         finish()
         os._exit(0)
-    while not os.path.exists(os.path.join(run_dir, "exit-code")):
+    # The real watcher returns once the run is over, not at its exit-code.
+    while not os.path.exists(os.path.join(run_dir, "summary.json")):
         time.sleep(0.05)
     sys.exit(0)
+write_pid()
 finish()

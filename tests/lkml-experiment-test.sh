@@ -753,27 +753,30 @@ label='Q: results.md lists the failed reviews'; check bash -c "grep -q 'ctl1.$AR
 label='Q: every run dir and branch cleaned up, the failed ones too'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
 label='Q: no runner branch left'; check no_runner_branches
 
-# ---- scenario U: a review run the launcher gave up on is kept --------------
+# ---- scenario U: a review run the launcher gave up on is stopped ----------
+# --wait-timeout leaves the run going. The runner stops it rather than let it
+# spend beside its retry and later fetch a branch nobody deletes.
 world u
 mkplain "$R/queue/u.yaml" plain-four 1
 setplain '["caught"]' '["caught"]'
 printf '{"esc1.%s.1": 1}\n' "$ARM_A" > "$CTL/review-unfinished.json"
 runit run > "$R/run.out" 2>&1; rc=$?
 label='U: run exits 0 with every review done'; check bash -c "[[ $rc -eq 0 ]] && python3 -I '$exp_py' --root '$R' status | grep -q 'reviews 4 done 0 running 0 failed'"
-label='U: the unfinished attempt is retried with its reason'; check python3 -I - "$R/plain-four/state/replay/esc1.$ARM_A.1.json" <<'PY'
+label='U: the unfinished attempt is stopped, then retried with its reason'; check python3 -I - "$R/plain-four/state/replay/esc1.$ARM_A.1.json" <<'PY'
 import json, sys
 st = json.load(open(sys.argv[1]))
-assert st['reasons'] == ['review run did not finish (launcher exited 1)'], st
-assert st['cleanup'][0]['notes'] == ['run dir kept: run not finished', 'branch absent'], st
+assert st['reasons'] == ['review run did not finish (launcher exited 124); stopped it'], st
+assert st['cleanup'][0]['notes'] == ['run dir removed', 'branch deleted'], st
 assert st['cleanup'][1]['notes'] == ['run dir removed', 'branch deleted'], st
 PY
-label="U: the unfinished run's dir is kept, the finished ones removed"; check python3 -I - "$CTL/reviewruns" "$R/plain-four/keys.json" "esc1.$ARM_A.1" <<'PY'
+label='U: exactly the given-up run was stopped'; check python3 -I - "$CTL/stop.log" "$R/plain-four/keys.json" "esc1.$ARM_A.1" <<'PY'
 import json, os, sys
-runs, keys, unit = sys.argv[1:]
+log, keys, unit = sys.argv[1:]
 key = [k for k, v in json.load(open(keys)).items() if v['unit'] == unit][0]
-assert os.listdir(runs) == [f'sbx-lkml-review-{key}'], os.listdir(runs)
+assert [os.path.basename(l.strip()) for l in open(log)] == [f'sbx-lkml-review-{key}'], open(log).read()
 PY
-label='U: the kept run is logged'; check grep -q "review plain-four/esc1.$ARM_A.1 cleanup: run dir kept: run not finished" "$R/run.out"
+label='U: no run dir or runner branch left, the stopped one included'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') ]]"
+label='U: no runner branch left'; check no_runner_branches
 
 # ---- scenario R: stop and restart a plain review mid-run -------------------
 world r
@@ -809,6 +812,43 @@ label='R: the restart harvested every review in flight'; check test "$(grep -c '
 label='R: run dirs and branches cleaned up after the restart'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
 label='R: no runner branch left'; check no_runner_branches
 label='R: partly on every rep is not reachable'; check bash -c "python3 -I '$exp_py' --root '$R' report plain-three | grep -q '^- esc1/D1: not reachable' && python3 -I '$exp_py' --root '$R' report plain-three | grep -q '^- reachable: 0 of 1 escape defects\$'"
+
+# ---- scenario T: restart while a run is in its tail -------------------------
+# fork-sandbox writes exit-code when the agent exits, then fetches the branch
+# back and writes summary.json. A restart landing in that window must wait
+# for the run to end: harvest it with its cost, and only then clean up.
+world t
+mkplain "$R/queue/t.yaml" plain-tail 1
+setplain '["caught"]' '["caught"]'
+printf '0.3\n' > "$CTL/review-detach.json"
+printf '2\n' > "$CTL/run-tail.json"
+python3 -I "$exp_py" --root "$R" run > "$R/run1.out" 2>&1 &
+pid=$!
+in_tail() {
+    local d
+    for d in "$CTL"/reviewruns/*/; do
+        [[ -f "$d/exit-code" && ! -f "$d/summary.json" ]] && return 0
+    done
+    return 1
+}
+for _ in $(seq 1 300); do in_tail && break; sleep 0.02; done
+label='T: a review run is in its tail when the runner stops'; check in_tail
+kill -TERM "$pid"; wait "$pid"
+runit run > "$R/run2.out" 2>&1; rc=$?
+label='T: the restart exits 0 with every review done'; check bash -c "[[ $rc -eq 0 ]] && python3 -I '$exp_py' --root '$R' status | grep -q 'reviews 4 done 0 running 0 failed'"
+label='T: the restart harvested a run in its tail'; check grep -q 'resumed: harvesting the run already in flight' "$R/run2.out"
+label='T: every claude review has its cost, none unavailable'; check python3 -I - "$R/plain-tail/state/replay" "$ARM_A" <<'PY'
+import json, os, sys
+d, arm = sys.argv[1:]
+for fn in os.listdir(d):
+    r = json.load(open(os.path.join(d, fn)))['result']
+    assert 'status' not in r, (fn, r)
+    assert r['summary']['duration_s'] is not None, (fn, r)
+    if f'.{arm}.' in fn:
+        assert r['summary']['cost_usd'] == 2.5, (fn, r)
+PY
+label='T: run dirs cleaned up after the restart'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
+label='T: no runner branch left'; check no_runner_branches
 
 # ---- scenario J: a root outside the scratch root ------------------------
 # fork-sandbox run (and fs-stub) takes judge evidence and handoffs only from

@@ -812,9 +812,10 @@ def cleanup_run(exp, cfg, stop, run_dir, branch):
         if run_dir and os.path.isdir(run_dir):
             if stop.protected(run_dir, exp, cfg):
                 notes.append("run dir kept: protected")
-            elif not os.path.isfile(os.path.join(run_dir, "exit-code")):
-                # The launcher gave up waiting (--wait-timeout) on a run that
-                # is still going: never pull its dir out from under it.
+            elif not run_over(run_dir):
+                # A run still going, or still in the tail after its
+                # exit-code (fetch-back, summary.json): never pull its dir
+                # out from under it.
                 notes.append("run dir kept: run not finished")
             else:
                 safe_rmtree(run_dir, cfg["fork_runs_root"])
@@ -1288,11 +1289,51 @@ def watch_run(argv, stop, kill_after, on_run_dir):
     return proc.returncode, run_dir
 
 
+def run_pid(run_dir):
+    """The pid fork-sandbox's runner recorded in <run-dir>/pid, or None."""
+    try:
+        text = open(os.path.join(run_dir, "pid")).read()
+    except OSError:
+        return None
+    digits = "".join(ch for ch in text if ch.isdigit())
+    return int(digits) if digits else None
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        # A zombie answers kill(0) but runs nothing: it is over.
+        stat = open(f"/proc/{pid}/stat").read()
+        return stat[stat.rindex(")") + 2:][:1] != "Z"
+    except (OSError, ValueError):
+        return True
+
+
+def run_over(run_dir):
+    """Whether a fork-sandbox run has truly ended. exit-code alone is not
+    that: the runner writes it when the agent exits, and only then fetches
+    the branch back into the project, writes summary.txt and summary.json
+    and appends its run log, all from inside the run dir. So the run is over
+    once the runner process recorded in <run-dir>/pid is gone (it also is
+    when the runner died before writing exit-code); with no pid to read,
+    once summary.json, the runner's last file, is there beside exit-code."""
+    pid = run_pid(run_dir)
+    if pid is not None:
+        return not pid_alive(pid)
+    return (os.path.isfile(os.path.join(run_dir, "exit-code"))
+            and os.path.isfile(os.path.join(run_dir, "summary.json")))
+
+
 def await_run(run_dir, stop, timeout, poll, what):
-    """Wait for a run an earlier runner launched to write its exit-code.
-    None when it has, else why not. Never launches anything."""
+    """Wait for a run to end (run_over). None when it has, else why not.
+    Never launches anything."""
     deadline = time.monotonic() + timeout
-    while not os.path.isfile(os.path.join(run_dir, "exit-code")):
+    while not run_over(run_dir):
         if not os.path.isdir(run_dir):
             return f"{what} run in flight was lost"
         if stop.requested:
@@ -1301,6 +1342,39 @@ def await_run(run_dir, stop, timeout, poll, what):
             return f"{what} run in flight did not finish"
         time.sleep(max(poll, 0.05))
     return None
+
+
+def stop_run(cfg, run_dir, what):
+    """`fork-sandbox stop <run-dir>` a run this runner is giving up on, so
+    it neither keeps spending beside its retry nor later fetches a branch
+    nobody cleans up. Its own teardown (fetch, summary.json) completes
+    before it returns. Returns a note for the attempt's reason."""
+    try:
+        r = subprocess.run(argv_of(cfg["fork_sandbox_cmd"]) + ["stop", run_dir],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
+        ok = r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    if ok and run_over(run_dir):
+        return "stopped it"
+    log(f"{what} run {run_dir}: fork-sandbox stop failed; the run may still be going")
+    return "fork-sandbox stop failed"
+
+
+def settle_run(cfg, stop, run_dir, rc, what):
+    """After `fork-sandbox run --wait` returned: None when its run is over
+    and ready to harvest, else the attempt's failure reason. A launcher
+    that returned 0 may still leave the runner a moment of its own tail to
+    finish; one that gave up (--wait-timeout, a watcher failure) leaves the
+    run going, and that run is stopped rather than orphaned."""
+    if run_over(run_dir):
+        return None
+    if rc == 0:
+        if await_run(run_dir, stop, 300, cfg["poll_interval"], what) is None:
+            return None
+        if stop.requested:
+            return f"interrupted before the {what} run finished"
+    return f"{what} run did not finish (launcher exited {rc}); " + stop_run(cfg, run_dir, what)
 
 
 def run_judge(exp, cfg, key, launch, handoff, stop, on_run_dir):
@@ -1325,12 +1399,14 @@ def run_judge(exp, cfg, key, launch, handoff, stop, on_run_dir):
                                 lambda rd: on_run_dir(rd, branch))
         result["exit_code"] = rc
         result["run_dir"] = run_dir
-        if stop.requested and run_dir and not os.path.isfile(os.path.join(run_dir, "exit-code")):
+        if stop.requested and run_dir and not run_over(run_dir):
             # The stop cut the watcher short of a run still going; whatever
             # its outbox holds now may be partial. The restart harvests it.
             reason = "interrupted before the judge run finished"
         else:
-            reason = harvest_judge(exp, key, case, run_dir)
+            reason = settle_run(cfg, stop, run_dir, rc, "judge") if run_dir else None
+            if reason is None:
+                reason = harvest_judge(exp, key, case, run_dir)
     except Exception as e:
         reason = f"runner error: {type(e).__name__}"
     result["reason"] = reason
@@ -1346,6 +1422,8 @@ def resume_judge(exp, cfg, key, inflight, stop):
     result = {"attempt": inflight.get("launch"), "branch": inflight.get("branch"),
               "run_dir": run_dir, "resumed": True}
     reason = await_run(run_dir, stop, cfg["judge_wait_timeout"], cfg["poll_interval"], "judge")
+    if reason == "judge run in flight did not finish":
+        reason += "; " + stop_run(cfg, run_dir, "judge")
     if reason is None:
         try:
             reason = harvest_judge(exp, key, case, run_dir)
@@ -1424,7 +1502,9 @@ def harvest_producer(exp, cfg, uid, run_dir):
     except (OSError, ValueError):
         pass
     st = run_status(cfg, run_dir)
-    if st is None:
+    if st is None or "exit_code" not in st:
+        # No answer, or fork-sandbox's state-only stand-in for a run with
+        # no summary.json ({state, branch, reply_file}): no cost to record.
         info["status"] = "unavailable"
     else:
         usage = st.get("usage") if isinstance(st.get("usage"), dict) else {}
@@ -1464,13 +1544,13 @@ def run_producer(exp, cfg, uid, launch, stop, on_run_dir):
         result["run_dir"] = run_dir
         if run_dir is None:
             reason = f"fork-sandbox run printed no run dir (exited {rc})"
-        elif stop.requested and not os.path.isfile(os.path.join(run_dir, "exit-code")):
+        elif stop.requested and not run_over(run_dir):
             reason = "interrupted before the review run finished"
-        elif not os.path.isfile(os.path.join(run_dir, "exit-code")):
-            reason = f"review run did not finish (launcher exited {rc})"
         else:
-            reason, info = harvest_producer(exp, cfg, uid, run_dir)
-            result.update(info)
+            reason = settle_run(cfg, stop, run_dir, rc, "review")
+            if reason is None:
+                reason, info = harvest_producer(exp, cfg, uid, run_dir)
+                result.update(info)
     except Exception as e:
         reason = f"runner error: {type(e).__name__}"
     result["reason"] = reason
@@ -1484,6 +1564,8 @@ def resume_producer(exp, cfg, uid, inflight, stop):
     result = {"attempt": inflight.get("launch"), "branch": inflight.get("branch"),
               "run_dir": run_dir, "resumed": True}
     reason = await_run(run_dir, stop, exp.spec["timeout"], cfg["poll_interval"], "review")
+    if reason == "review run in flight did not finish":
+        reason += "; " + stop_run(cfg, run_dir, "review")
     if reason is None:
         try:
             reason, info = harvest_producer(exp, cfg, uid, run_dir)
@@ -1707,14 +1789,15 @@ def render_plain_report(exp):
         out.append(f"- {arm}: " + (", ".join(f"{k} x{v}" for k, v in sorted(tags.items())) or "none"))
     out += ["", "## Reviews: validity, cost and wall time", "",
             "Cost and wall time are the reviewer runs' own, from `fork-sandbox status --json`; "
-            "a run that reports no cost (codex does not) is counted apart, never as $0.", "",
+            "a run that reports no cost (codex does not) is counted apart, never as $0, "
+            "and a run with no wall time is counted as unknown, never as 0 s.", "",
             "| arm | valid reviews | failed reviews | cost USD | runs without a cost | wall s |",
             "|---|---|---|---|---|---|"]
     for arm in arms:
         rs = [r for c in spec["cases"] for r in cells.get((c["id"], arm), [])]
         valid = sum(1 for r in rs if r["state"].get("status") == "done")
         bad = sum(1 for r in rs if r["state"].get("status") == "failed")
-        costs, uncosted, wall = [], 0, []
+        costs, uncosted, wall, untimed = [], 0, [], 0
         for r in rs:
             if r["state"].get("status") != "done":
                 continue
@@ -1727,8 +1810,10 @@ def render_plain_report(exp):
                 costs.append(c)
             if number(s.get("duration_s")) is not None:
                 wall.append(s["duration_s"])
+            else:
+                untimed += 1
         out.append(f"| {arm} | {valid} | {bad} | {f'{sum(costs):.2f}' if costs else 'unknown'} | "
-                   f"{uncosted} | {sum(wall):.0f} |")
+                   f"{uncosted} | {sum(wall):.0f}" + (f" ({untimed} unknown)" if untimed else "") + " |")
     out += ["", "## Failures", ""]
     if not failures:
         out.append("none")

@@ -318,8 +318,12 @@ SIGINT) stops its children and returns every unit cut short to pending
 without spending a retry. A judge is different: stopping `fork-sandbox run
 --wait` stops only the watcher, and the run itself goes on. The runner
 records each judge's run dir as soon as the launcher prints it, and on
-restart it waits for that run's `exit-code` and harvests its outbox. It does
-not launch a second, paid judge for the same key. A unit that exhausted its
+restart it waits for that run to end and harvests its outbox. It does not
+launch a second, paid judge for the same key. "End" is not `exit-code`
+alone: fork-sandbox writes that when the agent exits, and only then fetches
+the branch back and writes `summary.json`. The runner waits for the run's
+own process (`<run-dir>/pid`) to be gone, or, with no pid to read, for
+`summary.json`, and never harvests or deletes a run dir before then. A unit that exhausted its
 retries is `failed` and stays so; to retry it, delete its file under
 `<name>/state/replay/` (and its experiment's `settled.json`).
 
@@ -490,7 +494,11 @@ valid or not: the run dir (about half a gigabyte) is deleted, only inside
 run fetched into the project is deleted by the exact name recorded for
 that attempt, only if it exists and starts with the runner's own
 `sbx-lkml-judge-` or `sbx-lkml-review-`. Nothing is deleted by pattern.
-A run cut short by a stop is kept for the restart to harvest. A cleanup
+A run cut short by a stop is kept for the restart to harvest. A run the
+launcher gave up on (`--wait-timeout`, or a restart's wait that ran out) is
+stopped with `fork-sandbox stop <run-dir>` before its retry, so it neither
+spends beside the retry nor later fetches a branch nobody deletes; then it
+is cleaned up like any other. A cleanup
 failure is logged and noted in the unit's state file, and neither stops
 the other cleanups nor fails the unit.
 
