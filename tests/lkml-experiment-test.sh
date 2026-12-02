@@ -575,7 +575,13 @@ label='plain: refuses a missing cover file'; check pbad cover "s|cover: $tmp/cov
 label='plain: refuses a prompt without {head}'; check pbad nohead-ph "s|^review_prompt: .*|review_prompt: $tmp/review-prompt-nohead.md|" 'has no {head} placeholder'
 label='plain: refuses a spec with no prompt for an arm'; check pbad noprompt '/^review_prompt:/d' "arms.$ARM_A: no review_prompt, its own or the spec's"
 label='plain: refuses an arm prompt without a placeholder'; check pbad armph "s|effort: high}|effort: high, review_prompt: $tmp/review-prompt-nohead.md}|" 'review-prompt-nohead.md has no {head} placeholder'
-label='plain: refuses a bar for now'; check pbad bar '/^seed:/a bar: {test_catch_min: 3}' 'bar: mode plain-review takes no bar yet'
+label='plain: refuses a replay bar field'; check pbad bar '/^seed:/a bar: {report_only: true, test_catch_min: 3}' "bar: unknown field 'test_catch_min' (mode plain-review is report-only)"
+label='plain: refuses a bar that is not report-only'; check pbad baronly '/^seed:/a bar: {report_only: false, reachable_min: 1}' 'bar.report_only: must be true in mode plain-review'
+label='plain: refuses reachable_min above reps'; check pbad barmin '/^seed:/a bar: {report_only: true, reachable_min: 3}' 'bar.reachable_min: an integer from 1 to reps (2)'
+sed '/^seed:/a bar: {report_only: true, reachable_min: 1}' "$R/good.yaml" > "$R/good-bar.yaml"
+label='plain: accepts a report-only bar'; check runit validate "$R/good-bar.yaml"
+sed '/^seed:/a bar: {report_only: true, reachable_min: 1}' "$tmp/root-val/good.yaml" > "$R/bad-replaybar.yaml"
+label='a replay spec refuses a report-only bar'; check bash -c "python3 -I '$exp_py' --root '$R' validate '$R/bad-replaybar.yaml' 2>&1 | grep -q \"bar: unknown field 'report_only'\""
 printf 'Review {base}..{head}; you are the %s arm.\n' "$ARM_B" > "$tmp/review-prompt-leak.md"
 label='plain: refuses a prompt that names an arm'; check pbad leak "s|^review_prompt: .*|review_prompt: $tmp/review-prompt-leak.md|" "names arm '$ARM_B'; no reviewer or judge may see an arm label"
 mkplain "$R/rp.yaml" plain-valid 2
@@ -591,7 +597,9 @@ label='a replay case refuses base_sha'; check bash -c "python3 -I '$exp_py' --ro
 # ---- scenario P: plain review end to end ------------------------------------
 world p
 mkplain "$R/queue/p.yaml" plain-one 2
-setplain '["caught","partly"]' '["missed","caught"]'
+setplain '["caught","caught"]' '["missed","caught"]'
+printf '{"esc1.%s": ["blocking","nonblocking"]}\n' "$ARM_A" > "$CTL/raised.json"
+printf '{"ctl1.%s": [["real"],["wrong","plausible"]], "ctl1.%s": [[],["real"]]}\n' "$ARM_A" "$ARM_B" > "$CTL/blocking.json"
 runit run > "$R/run.out" 2>&1; rc=$?
 label='P: run exits 0'; check test "$rc" -eq 0
 label='P: one review per case x arm x rep, one judge per review'; check test "$(count "$CTL/review.log")" -eq 8 -a "$(count "$CTL/judge.log")" -eq 8
@@ -668,6 +676,17 @@ label='P: fork-sandbox status --json was asked once per review run'; check test 
 label='P: results.md written, settled report-only'; check bash -c "[[ -f '$R/plain-one/results.md' ]] && grep -q '\"verdict\": \"REPORT-ONLY\"' '$R/plain-one/settled.json'"
 label='P: review and judge run dirs removed'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
 label='P: every fetched review and judge branch deleted'; check no_runner_branches
+label='P: spec.json carries the default report-only bar'; check python3 -I - "$R/plain-one/spec.json" <<'PY'
+import json, sys
+spec = json.load(open(sys.argv[1]))
+assert spec['bar'] == {'report_only': True, 'reachable_min': 2} and spec['bar_source'] == 'default', spec['bar']
+PY
+runit report plain-one > "$R/report.out" 2>&1
+label='P: report prints the report-only summary, no pass/fail'; check bash -c "grep -q '^VERDICT: REPORT-ONLY\$' '$R/report.out' && grep -q '^- esc1/D1: REACHABLE (\`$ARM_A\` caught 2/2; \`$ARM_B\` caught 1/2)\$' '$R/report.out' && grep -q '^- reachable: 1 of 1 escape defects\$' '$R/report.out' && ! grep -Eq 'PASS|FAIL' '$R/report.out'"
+label='P: results.md counts caught/partly/missed and the catches raised blocking'; check grep -qF "| esc1 | D1 | 2 / 0 / 0 of 2, 1 of 2 caught blocking | 1 / 0 / 1 of 2, 1 of 1 caught blocking |" "$R/plain-one/results.md"
+label="P: results.md counts each control's other blocking points by call"; check grep -qF "| ctl1 | 1 / 1 / 1 | 1 / 0 / 0 |" "$R/plain-one/results.md"
+label='P: results.md totals cost and wall time per arm, a codex cost as unknown'; check bash -c "grep -qF '| $ARM_A | 4 | 0 | 10.00 | 0 | 406 |' '$R/plain-one/results.md' && grep -qF '| $ARM_B | 4 | 0 | unknown | 4 | 406 |' '$R/plain-one/results.md'"
+label='P: results.md quotes no review text'; check bash -c "! grep -q 'Review text' '$R/plain-one/results.md'"
 label='P: status counts reviews'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q 'plain-one: reviews 8 done 0 running 0 failed 0 pending of 8; judges 8 done'"
 
 # ---- scenario Q: per-arm prompts, a codex default model, retries ------------
@@ -675,8 +694,8 @@ world q
 mkplain "$R/queue/q.yaml" plain-two 2
 sed -i -e '/^review_prompt:/d' -e "s|effort: high}|effort: high, review_prompt: $tmp/review-prompt.md}|" \
     -e "s|model: codex-model-y, codex_args: \"-c reasoning=high\"}|review_prompt: $tmp/review-prompt-b.md}|" "$R/queue/q.yaml"
-setplain '["caught","caught"]' '["caught","caught"]'
-printf '{"esc1.%s.1": {"until_attempt": 1, "mode": "noreview"}, "ctl1.%s.2": {"until_attempt": 99, "mode": "empty"}}\n' "$ARM_A" "$ARM_B" > "$CTL/review-fail.json"
+setplain '["partly","partly"]' '["caught","caught"]'
+printf '{"esc1.%s.1": {"until_attempt": 1, "mode": "noreview"}, "ctl1.%s.2": {"until_attempt": 99, "mode": "empty"}, "esc1.%s.1": {"until_attempt": 99, "mode": "noreview"}}\n' "$ARM_A" "$ARM_B" "$ARM_B" > "$CTL/review-fail.json"
 runit run > "$R/run.out" 2>&1; rc=$?
 label='Q: run exits 0'; check test "$rc" -eq 0
 label="Q: each arm's reviews carry that arm's own rendered prompt"; check python3 -I - "$CTL/review.log" "$head_sha" "$sha" "$ARM_A" <<'PY'
@@ -716,8 +735,13 @@ assert st['status'] == 'failed' and len(st['reasons']) == 3, st
 assert sum(1 for l in open(rlog) if json.loads(l)['unit'] == unit) == 3
 keys = json.load(open(f'{d}/keys.json'))
 judged = {keys[json.loads(l)['branch'][len('sbx-lkml-judge-'):]]['unit'] for l in open(jlog)}
-assert unit not in judged and len(judged) == 7, judged
+assert unit not in judged and len(judged) == 6, judged
 PY
+runit report plain-two > "$R/report.out" 2>&1
+label='Q: a defect no arm reaches yet, with a short cell, is INCOMPLETE'; check grep -q "^- esc1/D1: INCOMPLETE (\`$ARM_A\` caught 0/2; \`$ARM_B\` caught 1/2 INCOMPLETE (1/2 scored))\$" "$R/report.out"
+label='Q: a short control cell is marked INCOMPLETE'; check grep -q "^- control ctl1: \`$ARM_B\` INCOMPLETE (1/2 scored)\$" "$R/report.out"
+label='Q: the count says how many defects are INCOMPLETE'; check grep -q '^- reachable: 0 of 1 escape defects; 1 INCOMPLETE$' "$R/report.out"
+label='Q: results.md lists the failed reviews'; check bash -c "grep -q 'ctl1.$ARM_B.2 (review): reviewer wrote no review.md' '$R/plain-two/results.md'"
 label='Q: every run dir and branch cleaned up, the failed ones too'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
 label='Q: no runner branch left'; check no_runner_branches
 
@@ -725,7 +749,7 @@ label='Q: no runner branch left'; check no_runner_branches
 world r
 mkplain "$R/queue/r.yaml" plain-three 2
 sed -i '/^seed:/a replay_retries: 0' "$R/queue/r.yaml"
-setplain '["caught","caught"]' '["missed","missed"]'
+setplain '["partly","partly"]' '["missed","missed"]'
 printf 'replay_concurrency: 2\n' >> "$R/runner.yaml"; sed -i '0,/^replay_concurrency: 4$/{/^replay_concurrency: 4$/d}' "$R/runner.yaml"
 printf '1.5\n' > "$CTL/review-detach.json"
 python3 -I "$exp_py" --root "$R" run > "$R/run1.out" 2>&1 &
@@ -754,6 +778,7 @@ PY
 label='R: the restart harvested every review in flight'; check test "$(grep -c 'resumed: harvesting the run already in flight' "$R/run2.out")" -eq "$inflight_n" -a "$launched_before" -ge 4
 label='R: run dirs and branches cleaned up after the restart'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
 label='R: no runner branch left'; check no_runner_branches
+label='R: partly on every rep is not reachable'; check bash -c "python3 -I '$exp_py' --root '$R' report plain-three | grep -q '^- esc1/D1: not reachable' && python3 -I '$exp_py' --root '$R' report plain-three | grep -q '^- reachable: 0 of 1 escape defects\$'"
 
 # ---- scenario J: a root outside the scratch root ------------------------
 # fork-sandbox run (and fs-stub) takes judge evidence and handoffs only from

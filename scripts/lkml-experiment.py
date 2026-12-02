@@ -267,6 +267,35 @@ def check_bar(bar, reps, errors):
             errors.append("bar.escape_fraction: at most 1")
 
 
+# mode plain-review has no PASS/FAIL: it reports which escaped defects any
+# one reviewer catches reliably. A defect is reachable when one arm is
+# scored `caught` on at least reachable_min reps.
+PLAIN_BAR_KEYS = ("report_only", "reachable_min")
+
+
+def default_plain_bar(reps):
+    return {"report_only": True, "reachable_min": -(-3 * reps // 5)}   # ceil(0.6 * reps)
+
+
+def check_plain_bar(bar, reps, errors):
+    if not isinstance(bar, dict):
+        errors.append("bar: mode plain-review takes {report_only: true, reachable_min: <int>}")
+        return None
+    for k in bar:
+        if k not in PLAIN_BAR_KEYS:
+            errors.append(f"bar: unknown field '{k}' (mode plain-review is report-only)")
+    if bar.get("report_only") is not True:
+        errors.append("bar.report_only: must be true in mode plain-review")
+    out = default_plain_bar(reps)
+    if "reachable_min" in bar:
+        v = bar["reachable_min"]
+        if not isinstance(v, int) or isinstance(v, bool) or v < 1 or v > reps:
+            errors.append(f"bar.reachable_min: an integer from 1 to reps ({reps})")
+        else:
+            out["reachable_min"] = v
+    return out
+
+
 # ---- spec validation ----------------------------------------------------------
 
 SPEC_KEYS = ("name", "seat", "project", "reps", "model", "thinking", "timeout",
@@ -559,9 +588,11 @@ def validate_spec(spec_path, cfg, deep=True):
         errors.append(f"judge prompt missing: {DEFAULT_JUDGE_PROMPT}")
     if plain:
         if raw.get("bar") is not None:
-            errors.append(f"bar: mode {PLAIN} takes no bar yet")
-        spec["bar"] = None
-        spec["bar_source"] = "default"
+            spec["bar"] = check_plain_bar(raw["bar"], spec["reps"], errors)
+            spec["bar_source"] = "spec"
+        else:
+            spec["bar"] = default_plain_bar(spec["reps"])
+            spec["bar_source"] = "default"
     elif "bar" in raw and raw["bar"] is not None:
         check_bar(raw["bar"], spec["reps"], errors)
         spec["bar"] = dict(raw["bar"]) if isinstance(raw["bar"], dict) else None
@@ -1540,28 +1571,162 @@ def evaluate(exp):
 
 
 def evaluate_plain(exp):
-    """mode plain-review: no bar to pass or fail."""
+    """mode plain-review: the report-only summary. No PASS/FAIL: per escape
+    defect, REACHABLE when any one arm is scored `caught` (not `partly`) on
+    at least reachable_min reps. A case/arm cell short of reps valid scores
+    is marked INCOMPLETE, never silently counted; a defect no arm reaches
+    yet with such a cell is INCOMPLETE rather than not reachable (a cell's
+    catches can only grow as its missing reps are scored)."""
+    spec = exp.spec
+    reps_n = spec["reps"]
+    m = spec["bar"]["reachable_min"]
     cells, failures = collect(exp)
-    return "REPORT-ONLY", [], cells, failures
+    arms = list(spec["arms"])
+
+    def scored(cid, arm):
+        return [r for r in cells.get((cid, arm), []) if r["score"] is not None]
+
+    lines = [f"Report only, no pass/fail. A defect is REACHABLE when any one arm is scored "
+             f"`caught` (`partly` is not a catch) on at least {m} of {reps_n} reps; a case/arm "
+             f"cell with fewer than {reps_n} valid scored reps is INCOMPLETE."]
+    reachable = total = incomplete = 0
+    for c in spec["cases"]:
+        if c["kind"] != "escape":
+            continue
+        for d in c["defect_ids"]:
+            total += 1
+            parts, hit, short = [], False, False
+            for arm in arms:
+                rs = scored(c["id"], arm)
+                caught = sum(1 for r in rs if r["score"]["defects"][d]["score"] == "caught")
+                hit = hit or caught >= m
+                note = ""
+                if len(rs) < reps_n:
+                    short = True
+                    note = f" INCOMPLETE ({len(rs)}/{reps_n} scored)"
+                parts.append(f"`{arm}` caught {caught}/{reps_n}{note}")
+            if hit:
+                status = "REACHABLE"
+                reachable += 1
+            elif short:
+                status = "INCOMPLETE"
+                incomplete += 1
+            else:
+                status = "not reachable"
+            lines.append(f"- {c['id']}/{d}: {status} ({'; '.join(parts)})")
+    for c in spec["cases"]:
+        if c["kind"] != "control":
+            continue
+        for arm in arms:
+            n = len(scored(c["id"], arm))
+            if n < reps_n:
+                lines.append(f"- control {c['id']}: `{arm}` INCOMPLETE ({n}/{reps_n} scored)")
+    lines.append(f"- reachable: {reachable} of {total} escape defects"
+                 + (f"; {incomplete} INCOMPLETE" if incomplete else ""))
+    return "REPORT-ONLY", lines, cells, failures
+
+
+def render_plain_report(exp):
+    spec = exp.spec
+    verdict, lines, cells, failures = evaluate_plain(exp)
+    arms = list(spec["arms"])
+    reps_n = spec["reps"]
+
+    def scored(cid, arm):
+        return [r for r in cells.get((cid, arm), []) if r["score"] is not None]
+
+    def short(rs):
+        return "" if len(rs) == reps_n else f" ({len(rs)} scored)"
+
+    out = [f"# Experiment {spec['name']}", "",
+           f"Verdict: **{verdict}** (mode {PLAIN} has no pass/fail bar)", "",
+           f"Plain review of each case's base..head, {reps_n} reps per arm, judge model "
+           f"`{spec['judge_model']}`. Bar source: {spec.get('bar_source', 'spec')}.", "",
+           "| arm | harness | model | effort / codex args |", "|---|---|---|---|"]
+    for arm, a in spec["arms"].items():
+        out.append(f"| {arm} | {a['harness']} | {a['model'] or 'account default'} | "
+                   f"{a.get('effort') or a.get('codex_args') or '-'} |")
+    out += ["", "## Summary", ""] + lines
+    out += ["", "## Defects caught / partly / missed (of reps), and catches raised blocking", "",
+            "| case | defect | " + " | ".join(arms) + " |", "|---|---|" + "---|" * len(arms)]
+    for c in spec["cases"]:
+        for d in c["defect_ids"]:
+            row = []
+            for arm in arms:
+                rs = scored(c["id"], arm)
+                t = {k: sum(1 for r in rs if r["score"]["defects"][d]["score"] == k) for k in SCORES}
+                blocking = sum(1 for r in rs if r["score"]["defects"][d]["score"] == "caught"
+                               and r["score"]["defects"][d].get("raised_as") == "blocking")
+                row.append(f"{t['caught']} / {t['partly']} / {t['missed']} of {reps_n}, "
+                           f"{blocking} of {t['caught']} caught blocking" + short(rs))
+            out.append(f"| {c['id']} | {d} | " + " | ".join(row) + " |")
+    out += ["", "## Control cases: other blocking points by call (real / plausible / wrong), "
+            "summed over reps", "", "| case | " + " | ".join(arms) + " |", "|---|" + "---|" * len(arms)]
+    for c in spec["cases"]:
+        if c["kind"] != "control":
+            continue
+        row = []
+        for arm in arms:
+            rs = scored(c["id"], arm)
+            t = {k: 0 for k in CALLS}
+            for r in rs:
+                for b in r["score"]["other_blocking"]:
+                    t[b["call"]] += 1
+            row.append(" / ".join(str(t[k]) for k in CALLS) + short(rs))
+        out.append(f"| {c['id']} | " + " | ".join(row) + " |")
+    out += ["", "## Verdict tags", ""]
+    for arm in arms:
+        tags = {}
+        for c in spec["cases"]:
+            for r in scored(c["id"], arm):
+                tags[r["score"]["verdict"]] = tags.get(r["score"]["verdict"], 0) + 1
+        out.append(f"- {arm}: " + (", ".join(f"{k} x{v}" for k, v in sorted(tags.items())) or "none"))
+    out += ["", "## Reviews: validity, cost and wall time", "",
+            "Cost and wall time are the reviewer runs' own, from `fork-sandbox status --json`; "
+            "a run that reports no cost (codex does not) is counted apart, never as $0.", "",
+            "| arm | valid reviews | failed reviews | cost USD | runs without a cost | wall s |",
+            "|---|---|---|---|---|---|"]
+    for arm in arms:
+        rs = [r for c in spec["cases"] for r in cells.get((c["id"], arm), [])]
+        valid = sum(1 for r in rs if r["state"].get("status") == "done")
+        bad = sum(1 for r in rs if r["state"].get("status") == "failed")
+        costs, uncosted, wall = [], 0, []
+        for r in rs:
+            if r["state"].get("status") != "done":
+                continue
+            s = r.get("summary") or {}
+            c = number(s.get("total_cost_usd"))
+            c = number(s.get("cost_usd")) if c is None else c
+            if c is None:
+                uncosted += 1
+            else:
+                costs.append(c)
+            if number(s.get("duration_s")) is not None:
+                wall.append(s["duration_s"])
+        out.append(f"| {arm} | {valid} | {bad} | {f'{sum(costs):.2f}' if costs else 'unknown'} | "
+                   f"{uncosted} | {sum(wall):.0f} |")
+    out += ["", "## Failures", ""]
+    if not failures:
+        out.append("none")
+    for uid, stage, reasons in failures:
+        out.append(f"- {uid} ({'review' if stage == 'replay' else stage}): {reasons[0]}")
+    out.append("")
+    return verdict, "\n".join(out)
 
 
 def render_report(exp):
     spec = exp.spec
+    if spec["mode"] == PLAIN:
+        return render_plain_report(exp)
     verdict, lines, cells, failures = evaluate(exp)
     arms = list(spec["arms"])
     reps_n = spec["reps"]
-    if spec["mode"] == PLAIN:
-        intro = (f"Plain review of each case's base..head, {reps_n} reps per arm, judge model "
-                 f"`{spec['judge_model']}`. Arms: "
-                 + "; ".join(f"`{k}` {a['harness']} `{a['model'] or 'account default'}`"
-                             for k, a in spec["arms"].items()) + ".")
-    else:
-        intro = (f"Seat `{spec['seat']}`, {reps_n} reps per arm, replay model `{spec['model']}` "
-                 f"({spec['mode']}), judge model `{spec['judge_model']}`. "
-                 f"Control arm `{spec['control_arm']}`, test arm `{spec['test_arm']}`. "
-                 f"Bar source: {spec.get('bar_source', 'spec')}.")
     out = [f"# Experiment {spec['name']}", "",
-           f"Verdict: **{verdict}**", "", intro, "",
+           f"Verdict: **{verdict}**", "",
+           f"Seat `{spec['seat']}`, {reps_n} reps per arm, replay model `{spec['model']}` "
+           f"({spec['mode']}), judge model `{spec['judge_model']}`. "
+           f"Control arm `{spec['control_arm']}`, test arm `{spec['test_arm']}`. "
+           f"Bar source: {spec.get('bar_source', 'spec')}.", "",
            "## Bar", ""] + lines + ["", "## Defects caught / partly / missed (of reps)", "",
                                       "| case | defect | " + " | ".join(arms) + " |",
                                       "|---|---|" + "---|" * len(arms)]
