@@ -152,11 +152,16 @@ setoutcomes() {
     printf '{"esc1.%s": %s, "esc1.%s": %s}\n' "$ARM_C" "$1" "$ARM_T" "$2" > "$CTL/outcome.json"
 }
 verdict() { runit report "$1" 2>/dev/null | sed -n 's/^VERDICT: //p'; }
-# runner_branches: the project's branches with the runner's own prefixes,
-# apart from the decoy no run recorded.
+# runner_branches: the project's branches with the runner's own prefixes
+# for this world's own keys. Scoped to the world: scenario E's SIGKILL can
+# orphan a judge launched before it printed its run dir, whose branch no
+# state ever recorded (the documented SIGKILL limit).
 runner_branches() {
+    local keys
+    keys=$(python3 -I -c 'import glob, json, sys; print("|".join(k for f in glob.glob(sys.argv[1] + "/*/keys.json") for k in json.load(open(f))))' "$R")
+    [[ -n "$keys" ]] || return 0
     git -C "$project" for-each-ref --format='%(refname:short)' refs/heads/ \
-        | grep -E '^sbx-lkml-(judge|review)-' | grep -v '^sbx-lkml-judge-decoy$'
+        | grep -E "^sbx-lkml-(judge|review)-($keys)(-r[0-9]+)?\$"
 }
 no_runner_branches() { [[ -z "$(runner_branches)" ]]; }
 empty_dir() { [[ -z "$(ls -A "$1" 2>/dev/null)" ]]; }
@@ -744,6 +749,28 @@ label='Q: the count says how many defects are INCOMPLETE'; check grep -q '^- rea
 label='Q: results.md lists the failed reviews'; check bash -c "grep -q 'ctl1.$ARM_B.2 (review): reviewer wrote no review.md' '$R/plain-two/results.md'"
 label='Q: every run dir and branch cleaned up, the failed ones too'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
 label='Q: no runner branch left'; check no_runner_branches
+
+# ---- scenario U: a review run the launcher gave up on is kept --------------
+world u
+mkplain "$R/queue/u.yaml" plain-four 1
+setplain '["caught"]' '["caught"]'
+printf '{"esc1.%s.1": 1}\n' "$ARM_A" > "$CTL/review-unfinished.json"
+runit run > "$R/run.out" 2>&1; rc=$?
+label='U: run exits 0 with every review done'; check bash -c "[[ $rc -eq 0 ]] && python3 -I '$exp_py' --root '$R' status | grep -q 'reviews 4 done 0 running 0 failed'"
+label='U: the unfinished attempt is retried with its reason'; check python3 -I - "$R/plain-four/state/replay/esc1.$ARM_A.1.json" <<'PY'
+import json, sys
+st = json.load(open(sys.argv[1]))
+assert st['reasons'] == ['review run did not finish (launcher exited 1)'], st
+assert st['cleanup'][0]['notes'] == ['run dir kept: run not finished', 'branch absent'], st
+assert st['cleanup'][1]['notes'] == ['run dir removed', 'branch deleted'], st
+PY
+label="U: the unfinished run's dir is kept, the finished ones removed"; check python3 -I - "$CTL/reviewruns" "$R/plain-four/keys.json" "esc1.$ARM_A.1" <<'PY'
+import json, os, sys
+runs, keys, unit = sys.argv[1:]
+key = [k for k, v in json.load(open(keys)).items() if v['unit'] == unit][0]
+assert os.listdir(runs) == [f'sbx-lkml-review-{key}'], os.listdir(runs)
+PY
+label='U: the kept run is logged'; check grep -q "review plain-four/esc1.$ARM_A.1 cleanup: run dir kept: run not finished" "$R/run.out"
 
 # ---- scenario R: stop and restart a plain review mid-run -------------------
 world r

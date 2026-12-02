@@ -144,6 +144,11 @@ def finish():
     open(os.path.join(run_dir, "exit-code"), "w").write("0\n")
 
 
+# review-unfinished.json: units whose first N attempts outlive the
+# launcher's --wait-timeout: it gives up, the run never writes exit-code.
+if reviewer and attempt <= ctlfile("review-unfinished.json", {}).get(unit, 0):
+    sys.exit(1)
+
 # judge-detach.json / review-detach.json (seconds): like the real launcher,
 # the run is detached and outlives this watcher; the watcher waits for its
 # exit-code.

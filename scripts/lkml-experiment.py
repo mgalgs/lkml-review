@@ -812,6 +812,10 @@ def cleanup_run(exp, cfg, stop, run_dir, branch):
         if run_dir and os.path.isdir(run_dir):
             if stop.protected(run_dir, exp, cfg):
                 notes.append("run dir kept: protected")
+            elif not os.path.isfile(os.path.join(run_dir, "exit-code")):
+                # The launcher gave up waiting (--wait-timeout) on a run that
+                # is still going: never pull its dir out from under it.
+                notes.append("run dir kept: run not finished")
             else:
                 safe_rmtree(run_dir, cfg["fork_runs_root"])
                 notes.append("run dir removed")
@@ -1462,6 +1466,8 @@ def run_producer(exp, cfg, uid, launch, stop, on_run_dir):
             reason = f"fork-sandbox run printed no run dir (exited {rc})"
         elif stop.requested and not os.path.isfile(os.path.join(run_dir, "exit-code")):
             reason = "interrupted before the review run finished"
+        elif not os.path.isfile(os.path.join(run_dir, "exit-code")):
+            reason = f"review run did not finish (launcher exited {rc})"
         else:
             reason, info = harvest_producer(exp, cfg, uid, run_dir)
             result.update(info)
