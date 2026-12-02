@@ -436,7 +436,8 @@ opaque keys from a seeded shuffle; the key-to-arm map is
 outbox has no valid `score.json` is retried (default 2), then failed.
 `score.json` must carry `defects` (every defect id with `caught`/`partly`/
 `missed`), `verdict` and `other_blocking` (each point called `real`,
-`plausible` or `wrong`); `docs/experiment/judge-prompt.md` and
+`plausible` or `wrong`; an entry may carry other fields too, such as
+`raised_as`); `docs/experiment/judge-prompt.md` and
 `rubric-example.md` are the generic prompt and rubric to start from.
 
 ### Runner config
@@ -454,7 +455,7 @@ launch_interval: 60       # minimum seconds between successive replay launches
 quota_gate: /path/to/command   # exit 0 = go; run before EVERY launch
 quota_interval: 300       # seconds between re-checks while paused
 on_settle: /path/to/command    # run once per experiment: <name> <report-path>
-fork_runs_root: /var/tmp/claude-scratch/forks   # a k8s replay's fork run dir is removed only inside this
+fork_runs_root: /var/tmp/claude-scratch/forks   # fork-sandbox run dirs are removed only inside this
 ```
 
 `--replay-concurrency` and `--judge-concurrency` override the config; a spec
@@ -482,6 +483,17 @@ thread's first 8 hex, so nothing is deleted when that prefix matches any
 source thread's. Logs, `status` and reports carry metadata only (ids, exit codes,
 counts, paths, costs, verdicts), never message or transcript contents.
 
+Judge runs, and the reviewer runs of a plain review (below), are cleaned up
+in every mode once their result is harvested and their retry decided,
+valid or not: the run dir (about half a gigabyte) is deleted, only inside
+`fork_runs_root` and never a path the runner protects, and the branch the
+run fetched into the project is deleted by the exact name recorded for
+that attempt, only if it exists and starts with the runner's own
+`sbx-lkml-judge-` or `sbx-lkml-review-`. Nothing is deleted by pattern.
+A run cut short by a stop is kept for the restart to harvest. A cleanup
+failure is logged and noted in the unit's state file, and neither stops
+the other cleanups nor fails the unit.
+
 ### Status and report
 
 `status` prints the runner's state and, per experiment, replays and judges
@@ -492,6 +504,111 @@ arithmetic. The report has the case x arm table of caught / partly / missed
 out of reps, blocking points by call per arm and case, the seat's verdict
 tags, replay validity and failures, and cost and wall time from the wake
 summaries.
+
+### Plain review: `mode: plain-review`
+
+Every replay experiment asks whether persona text makes a seat catch what
+escaped the panel. A plain-review experiment asks the question before it:
+how often does one ordinary, whole-PR review (one session told "review
+this PR", the review developers run by hand) catch those same escaped
+defects? If it does, the panel's target is reachable; if not, the escapes
+come from something else.
+
+Its unit is not a replay but one `fork-sandbox run --wait` per case, arm
+and rep:
+
+```
+fork-sandbox run --wait --wait-timeout <timeout> --harness <h> [--model <m>]
+    [--effort <e> | --codex-args <a>] --branch sbx-lkml-review-<key>[-r<n>]
+    --checkout <review_sha> --no-services [--attach-dir <dir with pr.md>]
+    <project> <rendered prompt>
+```
+
+The handoff is the arm's review prompt with `{base}` and `{head}` replaced
+by the case's full shas, written to `<work_root>/review/<key>/handoff.md`;
+the cover, when the case has one, is copied to
+`<work_root>/review/<key>/attach/pr.md` and that dir, holding nothing else,
+is attached. Both, and the branch, are named by the blind key, never the
+arm. The result is the run's `outbox/review.md`: a run without a non-empty
+one is a failed attempt, retried up to `replay_retries` and then failed.
+Harvest keeps it as `<name>/replays/<unit>/review.md` and records the
+run's exit code and, from `fork-sandbox status --json <run-dir>`, its wall
+time, cost (`cost_usd`, null for codex) and token counts. The judge reads
+that file verbatim as `review.md` (no mail headers to strip) beside the
+rubric and the case's defects, exactly as for a replay.
+
+The units go through the replay scheduler: the same concurrency, quota
+gate, launch spacing and stop semantics. As for a judge, a reviewer run's
+dir is recorded the moment the launcher prints it, so a restart harvests
+a run that finished, or is still going, while the runner was down rather
+than paying for another.
+
+```yaml
+name: plain-baseline-2026
+mode: plain-review
+project: /path/to/project
+reps: 5
+timeout: 3600                  # seconds the launcher waits for one review
+review_prompt: prompts/review.md   # must contain {base} and {head}
+arms:                          # label -> reviewer; labels never reach a reviewer or judge
+  first:  {harness: claude, model: claude-opus-5-5, effort: high}
+  second: {harness: codex, codex_args: "-c model_reasoning_effort=high"}
+  third:
+    harness: codex
+    model: some-codex-model
+    review_prompt: prompts/review-terse.md   # this arm's own prompt, over the spec's
+cases:
+  - id: esc1
+    kind: escape
+    base_sha: 0123456789abcdef0123456789abcdef01234567   # full shas, base an ancestor of head
+    review_sha: 89abcdef0123456789abcdef0123456789abcdef
+    defects: defects/esc1.md
+    cover: covers/esc1.md      # optional: handed to the reviewer as pr.md
+  - id: ctl1
+    kind: control
+    base_sha: 0123456789abcdef0123456789abcdef01234567
+    review_sha: fedcba9876543210fedcba9876543210fedcba98
+rubric: rubric.md
+judge_model: claude-opus-5-5
+bar: {report_only: true, reachable_min: 3}   # optional; default ceil(0.6 * reps)
+```
+
+Validation, beyond the common keys:
+
+- the replay-only keys are refused, so a spec mixed up between the modes
+  fails loudly: `seat`, `model`, `thinking`, `k8s`, `fork_sandbox`,
+  `review_target_mode`, `claude_credentials`, `allow_unmapped_k8s_model`,
+  `control_arm` and `test_arm`; an arm's `personas_*`; a case's `export`,
+  `cut`, `session`, `context`, `attachments_dir` and
+  `allow_missing_attachments`. A replay spec refuses `review_prompt`, and
+  a replay case `base_sha` and `cover`;
+- an arm names `harness` (`claude` or `codex`); `model` is required for
+  claude and passed through verbatim; a codex arm may leave it out, and is
+  then launched with no `--model` so codex runs on the account's default
+  (an account can refuse a pinned model). `effort` is for claude only,
+  `codex_args` for codex only;
+- an arm's own `review_prompt` overrides the spec's; every arm must end
+  up with one, and every prompt an arm uses must contain both `{base}`
+  and `{head}`;
+- a case's `review_sha` and `base_sha` are full 40-hex commits in the
+  project, different, the base an ancestor of the head;
+- no arm label may appear, as a word, in a prompt, cover, rubric or
+  defects file.
+
+The bar is report-only: no PASS or FAIL. `report` prints
+`VERDICT: REPORT-ONLY` and the summary, in which each escape defect is
+**REACHABLE** when any one arm is scored `caught` (not `partly`) on at
+least `reachable_min` reps, with the count of reachable defects of all
+escape defects. A case/arm cell with fewer valid scored reps than `reps`
+is marked **INCOMPLETE** rather than counted, and a defect no arm has
+reached yet with such a cell is INCOMPLETE, not "not reachable" (a cell's
+catches can only grow as its missing reps are scored). `results.md` also
+has, per case and defect, each arm's caught / partly / missed and how
+many catches were raised `blocking` (the judge's `raised_as`); per
+control case, each arm's other blocking points by call; and per arm, the
+reviewer runs' cost and wall time totals, with runs that report no cost
+counted apart rather than as $0. `status` counts this mode's units as
+reviews.
 
 Tests: `tests/lkml-experiment-test.sh` (stubs for the replay script and
 `fork-sandbox`; no model, cluster or network).

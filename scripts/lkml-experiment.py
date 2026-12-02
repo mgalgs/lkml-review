@@ -14,6 +14,15 @@ that ran. lkml-replay.sh replays one seat once; this script drives many
 replays per arm, judges each reply blind, scores, and decides against a
 bar written down before the run.
 
+A spec with `mode: plain-review` asks a different question: how often does
+one ordinary, whole-PR review catch the defects that escaped the panel?
+Its unit is not a replay but one `fork-sandbox run --wait` per case, arm
+and rep, told by the spec's (or the arm's own) review_prompt to review
+base..head and write outbox/review.md. An arm there is a reviewer
+(harness claude or codex, a model, effort or codex_args). The reviews go
+through the same blind judges, and the report is report-only: per escape
+defect, REACHABLE when one arm catches it on at least reachable_min reps.
+
 The root holds everything (--root, or $LKML_EXPERIMENT_ROOT):
 
   <root>/runner.yaml        optional runner config (see docs/replay.md)
@@ -29,6 +38,8 @@ root (runner config work_root, default /var/tmp/claude-scratch/lkml-experiment):
                                  blind key so the seat never sees its arm
   <work_root>/judge/<key>/       evidence dirs: rubric, defects, review body only
   <work_root>/judge/prompts/     the judge handoff
+  <work_root>/review/<key>/      a plain review's rendered handoff, and its
+                                 attach/ dir holding only pr.md (the cover)
 
 fork-sandbox run accepts an --attach-dir and a handoff only under the
 scratch root (/var/tmp/claude-scratch/), so `run` and `validate` refuse a
@@ -52,6 +63,13 @@ LKML_EXPERIMENT_REPLAY_SCRIPT and LKML_EXPERIMENT_FORK_SANDBOX override
 them), so tests stub both. Nothing here prints transcript contents: logs,
 status and reports carry ids, exit codes, counts, paths, costs and
 verdicts only.
+
+Every judge and plain-review run is cleaned up once its result is
+harvested and its retry decided: its run dir is deleted, only inside
+fork_runs_root, and the branch it fetched into the project, by its exact
+recorded name and only with the runner's own sbx-lkml-judge- or
+sbx-lkml-review- prefix. A run cut short by a stop is kept for the restart
+to harvest.
 
 Known limit: lkml-replay.sh is launched directly, and a replay's work dir
 is deleted after harvest. A runner killed with SIGKILL can leave a replay
