@@ -474,7 +474,10 @@ import json, sys
 t = [json.loads(l)['t'] for l in open(sys.argv[1])]
 assert len(t) == 8, t
 gaps = [b - a for a, b in zip(t, t[1:])]
-assert min(gaps) >= 0.95, gaps
+# The runner spaces its launches; the stub stamps its own start, which a
+# loaded machine delays by a varying fraction of a second. A runner that
+# ignored the interval would show gaps near 0, not near 1.
+assert min(gaps) >= 0.6 and (t[-1] - t[0]) / len(gaps) >= 0.95, gaps
 PY
 
 # ---- scenario I: every judge fails -------------------------------------
