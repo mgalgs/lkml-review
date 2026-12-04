@@ -758,6 +758,7 @@ label='P: report prints the report-only summary, no pass/fail'; check bash -c "g
 label='P: results.md counts caught/partly/missed and the catches raised blocking'; check grep -qF "| esc1 | D1 | 2 / 0 / 0 of 2, 1 of 2 caught blocking | 1 / 0 / 1 of 2, 1 of 1 caught blocking |" "$R/plain-one/results.md"
 label="P: results.md counts each control's other blocking points by call"; check grep -qF "| ctl1 | 1 / 1 / 1 | 1 / 0 / 0 |" "$R/plain-one/results.md"
 label='P: results.md totals cost and wall time per arm, a codex cost as unknown'; check bash -c "grep -qF '| $ARM_A | 4 | 0 | 10.00 | 0 | 406 |' '$R/plain-one/results.md' && grep -qF '| $ARM_B | 4 | 0 | unknown | 4 | 406 |' '$R/plain-one/results.md'"
+label="P: results.md's arm table shows no endpoint for claude and codex arms"; check bash -c "grep -qF '| $ARM_A | claude | claude-model-x | - | high | - |' '$R/plain-one/results.md' && grep -qF '| $ARM_B | codex | codex-model-y | - | -c reasoning=high | - |' '$R/plain-one/results.md'"
 label='P: results.md quotes no review text'; check bash -c "! grep -q 'Review text' '$R/plain-one/results.md'"
 label='P: status counts reviews'; check bash -c "python3 -I '$exp_py' --root '$R' status | grep -q 'plain-one: reviews 8 done 0 running 0 failed 0 pending of 8; judges 8 done'"
 
@@ -1004,6 +1005,11 @@ for fn in os.listdir(d):
     s = json.load(open(os.path.join(d, fn)))['result']['summary']
     assert s['cost_usd'] == (0 if fn.split('.')[1] in pi else 2.5), (fn, s)
 PY
+runit report plain-pi > "$R/report.out" 2>&1
+label="V: report names each arm's harness and model, and a pi arm's endpoint as host:port"; check bash -c "grep -qx 'arm $ARM_P: harness pi, model open-weights-a, endpoint model-a.example:8001' '$R/report.out' && grep -qx 'arm $ARM_Q: harness pi, model open-weights-b, endpoint model-b.example:8443' '$R/report.out' && grep -qx 'arm $ARM_A: harness claude, model claude-model-x' '$R/report.out'"
+label="V: results.md's arm table shows each pi arm's endpoint and cap"; check bash -c "grep -qF '| $ARM_P | pi | open-weights-a | model-a.example:8001 | - | 1 |' '$R/plain-pi/results.md' && grep -qF '| $ARM_Q | pi | open-weights-b | model-b.example:8443 | - | - |' '$R/plain-pi/results.md' && grep -qF '| $ARM_A | claude | claude-model-x | - | high | - |' '$R/plain-pi/results.md'"
+label="V: results.md totals a pi arm's reported zero cost as 0.00, not unknown"; check bash -c "grep -qF '| $ARM_P | 4 | 0 | 0.00 | 0 |' '$R/plain-pi/results.md' && grep -qF '| $ARM_A | 4 | 0 | 10.00 | 0 |' '$R/plain-pi/results.md'"
+label='V: neither results.md nor report carries an endpoint path or scheme'; check bash -c "! grep -q -e '/v1' -e 'http' '$R/plain-pi/results.md' '$R/report.out'"
 label='V: run dirs cleaned up'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
 label='V: no runner branch left'; check no_runner_branches
 

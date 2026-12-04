@@ -1809,10 +1809,13 @@ def render_plain_report(exp):
            f"Verdict: **{verdict}** (mode {PLAIN} has no pass/fail bar)", "",
            f"Plain review of each case's base..head, {reps_n} reps per arm, judge model "
            f"`{spec['judge_model']}`. Bar source: {spec.get('bar_source', 'spec')}.", "",
-           "| arm | harness | model | effort / codex args |", "|---|---|---|---|"]
+           "| arm | harness | model | endpoint | effort / codex args | max concurrency |",
+           "|---|---|---|---|---|---|"]
     for arm, a in spec["arms"].items():
         out.append(f"| {arm} | {a['harness']} | {a['model'] or 'account default'} | "
-                   f"{a.get('effort') or a.get('codex_args') or '-'} |")
+                   f"{endpoint_host(a['endpoint']) if a.get('endpoint') else '-'} | "
+                   f"{a.get('effort') or a.get('codex_args') or '-'} | "
+                   f"{a.get('max_concurrency') or '-'} |")
     out += ["", "## Summary", ""] + lines
     out += ["", "## Defects caught / partly / missed (of reps), and catches raised blocking", "",
             "| case | defect | " + " | ".join(arms) + " |", "|---|---|" + "---|" * len(arms)]
@@ -2473,6 +2476,10 @@ def cmd_report(root, args):
         return 2
     verdict, path = write_report(exp)
     print(f"VERDICT: {verdict}")
+    if exp.spec["mode"] == PLAIN:
+        for arm, a in exp.spec["arms"].items():
+            print(f"arm {arm}: harness {a['harness']}, model {a['model'] or 'account default'}"
+                  + (f", endpoint {endpoint_host(a['endpoint'])}" if a.get("endpoint") else ""))
     _, lines, _, _ = evaluate(exp)
     for line in lines:
         print(line)
