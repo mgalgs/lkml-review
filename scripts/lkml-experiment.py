@@ -2174,11 +2174,12 @@ class Runner:
     def running(self, kind, name=None):
         return sum(1 for (k, n, _) in self.threads if k == kind and (name is None or n == name))
 
-    def arm_load(self, exp, arm):
+    def arm_load(self, exp, arm, inflight):
         """An arm's producers running: watched by this runner, or launched
-        by an earlier one and in flight still, not yet resumed."""
-        units = {u for (k, n, u) in self.threads if k == "replay" and n == exp.name}
-        units |= {u for u in exp.unit_ids() if exp.replay_state(u).get("inflight")}
+        by an earlier one and in flight still, not yet resumed. `inflight`
+        is the experiment's units with a recorded run, read once a launch
+        pass: within one, only a unit this runner watches gains one."""
+        units = {u for (k, n, u) in self.threads if k == "replay" and n == exp.name} | inflight
         return sum(1 for u in units if u.split(".")[1] == arm)
 
     def replay_candidates(self):
@@ -2223,6 +2224,7 @@ class Runner:
         # self-hosted pi arm) spends none and launches regardless, and never
         # asks the gate, so its launches neither pause nor resume it.
         gate = []
+        inflight_of = {}      # experiment name -> units with a run in flight, read once a pass
 
         def gate_open():
             if not gate:
@@ -2283,8 +2285,12 @@ class Runner:
             # arms keep launching. A resume above is never held by it (its
             # run is already going, and already counted).
             arm_cap = exp.spec["arms"][uid.split(".")[1]].get("max_concurrency") if plain else None
-            if arm_cap and self.arm_load(exp, uid.split(".")[1]) >= arm_cap:
-                continue
+            if arm_cap:
+                if exp.name not in inflight_of:
+                    inflight_of[exp.name] = {u for u in exp.unit_ids()
+                                             if exp.replay_state(u).get("inflight")}
+                if self.arm_load(exp, uid.split(".")[1], inflight_of[exp.name]) >= arm_cap:
+                    continue
             interval = exp.spec["launch_interval"]
             if interval is None:
                 interval = self.cfg["launch_interval"]
