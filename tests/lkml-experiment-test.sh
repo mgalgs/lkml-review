@@ -89,6 +89,31 @@ setplain() {
     printf '{"esc1.%s": %s, "esc1.%s": %s}\n' "$ARM_A" "$1" "$ARM_B" "$2" > "$CTL/outcome.json"
 }
 
+# mkpi <path> <name> <reps>: a plain-review spec with two sealed pi arms on
+# two invented self-hosted endpoints, and one claude arm.
+ARM_P=wren ARM_Q=finch
+EP_P=http://model-a.example:8001/v1 EP_Q=https://model-b.example:8443/v1
+mkpi() {
+    cat > "$1" <<SPEC
+name: $2
+mode: plain-review
+project: $project
+reps: $3
+timeout: 60
+rubric: $tmp/rubric.md
+judge_model: claude-judge-model
+seed: fixed-seed
+review_prompt: $tmp/review-prompt.md
+arms:
+  $ARM_P: {harness: pi, model: open-weights-a, endpoint: "$EP_P"}
+  $ARM_Q: {harness: pi, model: open-weights-b, endpoint: "$EP_Q"}
+  $ARM_A: {harness: claude, model: claude-model-x, effort: high}
+cases:
+  - {id: esc1, kind: escape, review_sha: $head_sha, base_sha: $sha, defects: $tmp/defects.md, cover: $tmp/cover.md}
+  - {id: ctl1, kind: control, review_sha: $head_sha, base_sha: $sha}
+SPEC
+}
+
 # mkspec <path> <name> <mode> <reps>: a two-arm, two-case spec (an escape case
 # and a control case whose wake follows a moved review target).
 mkspec() {
@@ -568,7 +593,7 @@ label='plain: refuses test_arm'; check pbad tstarm "/^seed:/a test_arm: $ARM_B" 
 label='plain: refuses a personas_ref on an arm'; check pbad pref "s|effort: high}|effort: high, personas_ref: $old_ref}|" "arms.$ARM_A.personas_ref: a replay key"
 label='plain: refuses a case export'; check pbad export "s|cover: $tmp/cover.md}|cover: $tmp/cover.md, export: $tmp/thread.json}|" 'case esc1.export: a replay key'
 label='plain: refuses a case session'; check pbad session "s|base_sha: $sha}|base_sha: $sha, session: {id: x}}|" 'case ctl1.session: a replay key'
-label='plain: refuses an unknown harness'; check pbad harness 's/harness: codex/harness: pi/' "arms.$ARM_B.harness: claude or codex"
+label='plain: refuses an unknown harness'; check pbad harness 's/harness: codex/harness: gemini/' "arms.$ARM_B.harness: claude, codex or pi"
 label='plain: refuses effort on a codex arm'; check pbad cxeffort 's/codex_args: "-c reasoning=high"/effort: high/' "arms.$ARM_B.effort: only for harness claude"
 label='plain: refuses codex_args on a claude arm'; check pbad clcodex 's/effort: high}/codex_args: "-c x=1"}/' "arms.$ARM_A.codex_args: only for harness codex"
 label='plain: refuses a claude arm without a model'; check pbad clmodel 's/model: claude-model-x, //' "arms.$ARM_A.model: required for harness claude"
@@ -596,6 +621,24 @@ mkplain "$R/rp.yaml" plain-valid 2
 sed -i -e '/^review_prompt:/d' -e "s|effort: high}|effort: high, review_prompt: $tmp/review-prompt.md}|" \
     -e "s|codex_args: \"-c reasoning=high\"}|codex_args: \"-c reasoning=high\", review_prompt: $tmp/review-prompt-b.md}|" "$R/rp.yaml"
 label='plain: accepts per-arm prompts with no spec-level one'; check runit validate "$R/rp.yaml"
+
+# ---- plain-review: sealed pi arms -------------------------------------------
+mkpi "$R/good.yaml" pi-valid 2
+label='pi: validate accepts two pi arms and a claude arm'; check runit validate "$R/good.yaml"
+label='pi: refuses a pi arm without an endpoint'; check pbad pinoep "s|, endpoint: \"$EP_P\"}|}|" "arms.$ARM_P.endpoint: required for harness pi"
+label='pi: refuses an empty endpoint'; check pbad piempty "s|endpoint: \"$EP_P\"|endpoint: \"\"|" "arms.$ARM_P.endpoint: a non-empty http:// or https:// URL"
+label='pi: refuses a pi arm without a model'; check pbad pinomodel 's/model: open-weights-a, //' "arms.$ARM_P.model: required for harness pi"
+label='pi: refuses a non-http endpoint'; check pbad piftp "s|endpoint: \"$EP_P\"|endpoint: \"ftp://model-a.example/v1\"|" "arms.$ARM_P.endpoint: an http:// or https:// URL with a host, not ftp://model-a.example/v1"
+label='pi: refuses an endpoint with no host'; check pbad pinohost "s|endpoint: \"$EP_P\"|endpoint: \"http:///v1\"|" "arms.$ARM_P.endpoint: an http:// or https:// URL with a host"
+label='pi: refuses an endpoint on a claude arm'; check pbad clep "s|effort: high}|effort: high, endpoint: \"$EP_P\"}|" "arms.$ARM_A.endpoint: only for harness pi"
+label='pi: refuses effort on a pi arm'; check pbad pieffort "s|model: open-weights-a, |model: open-weights-a, effort: high, |" "arms.$ARM_P.effort: only for harness claude"
+label='pi: refuses codex_args on a pi arm'; check pbad picx "s|model: open-weights-a, |model: open-weights-a, codex_args: \"-c x=1\", |" "arms.$ARM_P.codex_args: only for harness codex"
+printf 'Review {base}..{head} as open-weights-b would.\n' > "$tmp/review-prompt-model.md"
+label="pi: refuses a review prompt naming a pi arm's model"; check pbad pimodelleak "s|^review_prompt: .*|review_prompt: $tmp/review-prompt-model.md|" "names arm '$ARM_Q's model; no reviewer or judge may see it"
+printf 'Review {base}..{head}; served from MODEL-A.example.\n' > "$tmp/review-prompt-host.md"
+label="pi: refuses a review prompt naming a pi arm's endpoint host"; check pbad pihostleak "s|^review_prompt: .*|review_prompt: $tmp/review-prompt-host.md|" "names arm '$ARM_P's endpoint host; no reviewer or judge may see it"
+printf '# Cover\n\nbenchmarked on model-b.example:8443\n' > "$tmp/cover-host.md"
+label="pi: refuses a cover naming a pi arm's endpoint host"; check pbad picoverleak "s|cover: $tmp/cover.md|cover: $tmp/cover-host.md|" "cover-host.md: names arm '$ARM_Q's endpoint host"
 mkspec "$R/replay.yaml" valid host 2
 sed '/^seed:/a review_prompt: x.md' "$R/replay.yaml" > "$R/bad-rprp.yaml"
 label='a replay spec refuses review_prompt'; check bash -c "! python3 -I '$exp_py' --root '$R' validate '$R/bad-rprp.yaml' 2>&1 | grep -q '^ok' && python3 -I '$exp_py' --root '$R' validate '$R/bad-rprp.yaml' 2>&1 | grep -q 'review_prompt: only with mode plain-review'"
@@ -640,6 +683,23 @@ for r in rows:
     else:
         assert '--attach-dir' not in a and r['attach_files'] is None, a
 assert len({r['unit'] for r in rows}) == 8
+PY
+label='P: claude and codex producer argv is exactly what it was before pi arms'; check python3 -I - "$CTL/review.log" "$R/plain-one/keys.json" "$head_sha" "$tmp/work" "$project" "$ARM_A" <<'PY'
+import json, os, sys
+log, keys, head, work, project, arm_a = sys.argv[1:]
+keys = json.load(open(keys))
+for r in (json.loads(l) for l in open(log)):
+    key = r['branch'][len('sbx-lkml-review-'):]
+    case, arm, _ = r['unit'].split('.')
+    d = os.path.join(work, 'review', key)
+    flags = (['--harness', 'claude', '--model', 'claude-model-x', '--effort', 'high'] if arm == arm_a else
+             ['--harness', 'codex', '--model', 'codex-model-y', '--codex-args', '-c reasoning=high'])
+    want = (['run', '--wait', '--wait-timeout', '60'] + flags +
+            ['--branch', r['branch'], '--checkout', head, '--no-services'] +
+            (['--attach-dir', os.path.join(d, 'attach')] if case == 'esc1' else []) +
+            [project, os.path.join(d, 'handoff.md')])
+    norm = lambda v: [os.path.realpath(x) if x.startswith('/') else x for x in v]
+    assert norm(r['argv']) == norm(want), (r['argv'], want)
 PY
 label='P: nothing a reviewer or judge sees names an arm'; check python3 -I - "$CTL/review.log" "$CTL/judge.log" "$tmp/work" "$ARM_A" "$ARM_B" <<'PY'
 import json, os, sys
@@ -849,6 +909,77 @@ for fn in os.listdir(d):
 PY
 label='T: run dirs cleaned up after the restart'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
 label='T: no runner branch left'; check no_runner_branches
+
+# ---- scenario V: sealed pi arms beside a claude arm, the gate paused -------
+# A pi arm spends no paid account: with the quota gate failing, its reviews
+# still launch while the claude arm's reviews and every judge wait.
+world v
+mkpi "$R/queue/v.yaml" plain-pi 2
+printf '0.4\n' > "$CTL/review-hold.json"
+touch "$CTL/pause"
+python3 -I "$exp_py" --root "$R" run > "$R/run.out" 2>&1 &
+pid=$!
+pi_ended() { [[ -f "$CTL/review-end.log" ]] && grep -cE "\"unit\": \"[a-z0-9]+\.($ARM_P|$ARM_Q)\." "$CTL/review-end.log" || echo 0; }
+for _ in $(seq 1 400); do [[ $(pi_ended) -ge 8 ]] && break; sleep 0.05; done
+sleep 0.6
+runit status > "$R/status-paused.out"
+cp "$CTL/review.log" "$CTL/review-paused.log"
+label='V: with the gate failing, every pi review launched and no claude review'; check python3 -I - "$CTL/review-paused.log" "$ARM_P" "$ARM_Q" <<'PY'
+import collections, json, sys
+log, *pi = sys.argv[1:]
+n = collections.Counter(json.loads(l)['unit'].split('.')[1] for l in open(log))
+assert set(n) == set(pi) and all(v == 4 for v in n.values()), n
+PY
+label='V: no judge launched while the gate fails'; check test ! -e "$CTL/judge.log"
+label="V: status counts only the claude reviews and the judges as waiting on quota"; check bash -c "grep -q 'paused on the quota gate' '$R/status-paused.out' && grep -q 'plain-pi: reviews 8 done 0 running 0 failed 4 pending of 12; judges 0 done 0 running 0 failed 8 pending; waiting on quota 12' '$R/status-paused.out'"
+rm -f "$CTL/pause"
+wait "$pid"; rc=$?
+label='V: the runner finishes once the gate opens'; check bash -c "[[ $rc -eq 0 ]] && python3 -I '$exp_py' --root '$R' status | grep -q 'plain-pi: reviews 12 done 0 running 0 failed 0 pending of 12; judges 12 done'"
+label='V: one pause line and one resume line'; check test "$(grep -c 'quota gate: paused' "$R/run.out")" -eq 1 -a "$(grep -c 'quota gate: resumed' "$R/run.out")" -eq 1
+label='V: no launch was refused for its endpoint flag'; check test ! -e "$CTL/endpoint-refused.log"
+label='V: each pi review ran sealed against its own endpoint, the claude ones unchanged'; check python3 -I - "$CTL/review.log" "$head_sha" "$tmp/work" "$project" "$ARM_P" "$EP_P" "$ARM_Q" "$EP_Q" <<'PY'
+import json, os, sys
+log, head, work, project, arm_p, ep_p, arm_q, ep_q = sys.argv[1:]
+flags = {arm_p: ['--harness', 'pi', '--network', 'sealed', '--model', 'open-weights-a', '--model-endpoint', ep_p],
+         arm_q: ['--harness', 'pi', '--network', 'sealed', '--model', 'open-weights-b', '--model-endpoint', ep_q]}
+rows = [json.loads(l) for l in open(log)]
+assert len(rows) == 12 and len({r['unit'] for r in rows}) == 12, len(rows)
+for r in rows:
+    key = r['branch'][len('sbx-lkml-review-'):]
+    case, arm, _ = r['unit'].split('.')
+    d = os.path.join(work, 'review', key)
+    f = flags.get(arm, ['--harness', 'claude', '--model', 'claude-model-x', '--effort', 'high'])
+    want = (['run', '--wait', '--wait-timeout', '60'] + f +
+            ['--branch', r['branch'], '--checkout', head, '--no-services'] +
+            (['--attach-dir', os.path.join(d, 'attach')] if case == 'esc1' else []) +
+            [project, os.path.join(d, 'handoff.md')])
+    norm = lambda v: [os.path.realpath(x) if x.startswith('/') else x for x in v]
+    assert norm(r['argv']) == norm(want), (r['argv'], want)
+PY
+label='V: nothing a reviewer or judge sees names an arm, an endpoint host or a pi model'; check python3 -I - "$CTL/review.log" "$CTL/judge.log" "$tmp/work" "$ARM_P" "$ARM_Q" "$ARM_A" model-a.example model-b.example open-weights-a open-weights-b <<'PY'
+import json, os, sys
+rlog, jlog, work, *secrets = sys.argv[1:]
+for r in [json.loads(l) for l in open(rlog)] + [json.loads(l) for l in open(jlog)]:
+    blob = ' '.join([r['branch']] + [x for x in r['argv'] if x.startswith('/')] + [r.get('handoff') or '', r.get('pr') or ''])
+    assert not any(s in blob for s in secrets), blob
+for r in (json.loads(l) for l in open(jlog)):
+    assert not any(s in ' '.join(r['argv']) for s in secrets), r['argv']
+for dirpath, dirs, files in os.walk(work):
+    for n in dirs + files:
+        assert not any(s in n for s in secrets), os.path.join(dirpath, n)
+    for f in files:
+        text = open(os.path.join(dirpath, f), errors='replace').read()
+        assert not any(s in text for s in secrets), os.path.join(dirpath, f)
+PY
+label="V: a pi review's cost is recorded as fork-sandbox reported it, zero"; check python3 -I - "$R/plain-pi/state/replay" "$ARM_P" "$ARM_Q" <<'PY'
+import json, os, sys
+d, *pi = sys.argv[1:]
+for fn in os.listdir(d):
+    s = json.load(open(os.path.join(d, fn)))['result']['summary']
+    assert s['cost_usd'] == (0 if fn.split('.')[1] in pi else 2.5), (fn, s)
+PY
+label='V: run dirs cleaned up'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
+label='V: no runner branch left'; check no_runner_branches
 
 # ---- scenario J: a root outside the scratch root ------------------------
 # fork-sandbox run (and fs-stub) takes judge evidence and handoffs only from

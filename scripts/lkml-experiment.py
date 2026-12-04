@@ -91,6 +91,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 try:
     import yaml
@@ -335,7 +336,10 @@ REPLAY_ONLY_KEYS = ("seat", "fork_sandbox", "k8s", "review_target_mode", "thinki
                     "control_arm", "test_arm")
 PLAIN_CASE_KEYS = ("id", "kind", "review_sha", "base_sha", "defects", "cover")
 PLAIN_ONLY_CASE_KEYS = ("base_sha", "cover")
-PLAIN_ARM_KEYS = ("harness", "model", "effort", "codex_args", "review_prompt")
+PLAIN_ARM_KEYS = ("harness", "model", "effort", "codex_args", "review_prompt", "endpoint")
+# A pi arm runs sealed against a self-hosted OpenAI-compatible endpoint: it
+# spends no paid account, so its launch does not consult the quota gate.
+SEALED_HARNESSES = ("pi",)
 SESSION_KEYS = ("transcript", "id", "cut", "live_cli_version", "previous_target")
 
 
@@ -361,6 +365,33 @@ def first_error_line(text):
     return ""
 
 
+def endpoint_error(endpoint):
+    """Why a pi arm's endpoint is unusable, or None: an http(s) URL with a host."""
+    if endpoint is None:
+        return "required for harness pi"
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        return "a non-empty http:// or https:// URL"
+    try:
+        u = urllib.parse.urlsplit(endpoint)
+        u.port                                    # a malformed port raises
+    except ValueError:
+        return f"not a URL: {endpoint}"
+    if u.scheme not in ("http", "https") or not u.hostname or endpoint != endpoint.strip():
+        return f"an http:// or https:// URL with a host, not {endpoint}"
+    return None
+
+
+def endpoint_host(endpoint):
+    """host:port of an endpoint URL (no scheme, credentials or path)."""
+    u = urllib.parse.urlsplit(endpoint)
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    return f"{host}:{u.port}" if u.port else host
+
+
+def sealed(arm):
+    return arm.get("harness") in SEALED_HARNESSES
+
+
 def check_plain_arms(arms, spec, errors, path_of):
     """mode plain-review: an arm is a reviewer, a harness and a model."""
     if not isinstance(arms, dict) or not arms:
@@ -379,18 +410,27 @@ def check_plain_arms(arms, spec, errors, path_of):
                 errors.append(f"{where}.{k}: " + ("a replay key; mode plain-review does not take it"
                                                   if k.startswith("personas_") else "unknown key"))
         harness = a.get("harness")
-        if harness not in ("claude", "codex"):
-            errors.append(f"{where}.harness: claude or codex")
+        if harness not in ("claude", "codex", "pi"):
+            errors.append(f"{where}.harness: claude, codex or pi")
         # A codex arm may leave its model unset: it then runs on the
         # account's default, which a pinned model can be refused in favour of.
         model = a.get("model")
         if model is None and harness == "codex":
             pass
         elif not isinstance(model, str) or not model.strip():
-            errors.append(f"{where}.model: " + ("required for harness claude" if model is None
+            errors.append(f"{where}.model: " + (f"required for harness {harness}" if model is None
                                                 else "a non-empty string"))
         entry = {"harness": harness, "model": model, "effort": None, "codex_args": None,
-                 "review_prompt": None}
+                 "review_prompt": None, "endpoint": None}
+        endpoint = a.get("endpoint")
+        if harness == "pi":
+            reason = endpoint_error(endpoint)
+            if reason:
+                errors.append(f"{where}.endpoint: {reason}")
+            else:
+                entry["endpoint"] = endpoint
+        elif endpoint is not None:
+            errors.append(f"{where}.endpoint: only for harness pi")
         if a.get("review_prompt") is not None:
             # This arm's own prompt, over the spec-level one.
             entry["review_prompt"] = path_of(a["review_prompt"], f"{where}.review_prompt")
@@ -748,6 +788,16 @@ def validate_spec(spec_path, cfg, deep=True):
                     errors.append(f"{path}: names arm '{label}'s personas ref; the judge must not see it")
                 if plain and re.search(r"(?<![A-Za-z0-9_-])" + re.escape(label) + r"(?![A-Za-z0-9_-])", text):
                     errors.append(f"{path}: names arm '{label}'; no reviewer or judge may see an arm label")
+                # A self-hosted arm is as identifiable by its server or its
+                # model as by its label: neither may appear, even in part
+                # of a longer word.
+                if plain and a.get("endpoint"):
+                    host = urllib.parse.urlsplit(a["endpoint"]).hostname
+                    if host.lower() in text.lower():
+                        errors.append(f"{path}: names arm '{label}'s endpoint host; "
+                                      "no reviewer or judge may see it")
+                    if a.get("model") and a["model"].lower() in text.lower():
+                        errors.append(f"{path}: names arm '{label}'s model; no reviewer or judge may see it")
 
     if deep and not errors and not plain:
         errors.extend(prepare_check(spec, cfg))
@@ -1466,8 +1516,12 @@ def producer_argv(cfg, spec, case, arm, branch, handoff, attach):
     argv = argv_of(cfg["fork_sandbox_cmd"]) + [
         "run", "--wait", "--wait-timeout", str(int(spec["timeout"])),
         "--harness", a["harness"]]
+    if sealed(a):
+        argv += ["--network", "sealed"]
     if a.get("model") is not None:
         argv += ["--model", a["model"]]
+    if a.get("endpoint"):
+        argv += ["--model-endpoint", a["endpoint"]]
     if a.get("effort"):
         argv += ["--effort", a["effort"]]
     if a.get("codex_args"):
@@ -2140,6 +2194,19 @@ class Runner:
         return path
 
     def launch(self):
+        # The quota gate is asked at most once a pass, and while paused only
+        # once its quota_interval is up. A closed gate holds back judges and
+        # every producer that spends a paid account; a sealed producer (a
+        # self-hosted pi arm) spends none and launches regardless, and never
+        # asks the gate, so its launches neither pause nor resume it.
+        gate = []
+
+        def gate_open():
+            if not gate:
+                due = not self.paused or time.monotonic() >= self.next_gate
+                gate.append(due and self.gate_ok())
+            return gate[0]
+
         # Judges first: they are cheap to start and free the pipeline's tail.
         for exp, key in self.judge_candidates():
             cap = min(self.judge_conc, exp.spec["judge_concurrency"] or self.judge_conc)
@@ -2156,8 +2223,8 @@ class Runner:
                 self.spawn("judge", exp, key, lambda e=exp, k=key, i=inflight:
                            resume_judge(e, self.cfg, k, i, self.stop))
                 continue
-            if not self.gate_ok():
-                return
+            if not gate_open():
+                continue
             attempt = len(st.get("reasons", [])) + 1
             launch_n = st.get("launches", 0) + 1
             st.update(status="running", started=now(), launches=launch_n)
@@ -2194,8 +2261,8 @@ class Runner:
             wait = self.last_launch + interval - time.monotonic()
             if wait > 0:
                 return
-            if not self.gate_ok():
-                return
+            if not (plain and sealed(exp.spec["arms"][uid.split(".")[1]])) and not gate_open():
+                continue
             st = exp.replay_state(uid)
             attempt = len(st.get("reasons", [])) + 1
             st.update(status="running", started=now())
@@ -2262,8 +2329,7 @@ class Runner:
         self.scan_queue()
         while not self.stop.requested:
             self.reap()
-            if time.monotonic() >= self.next_gate or not self.paused:
-                self.launch()
+            self.launch()
             self.reap()
             self.settle()
             self.write_runner_state()
@@ -2352,18 +2418,22 @@ def cmd_status(root, args):
         exp = Experiment(root, name)
         c = {"done": 0, "running": 0, "failed": 0, "pending": 0}
         j = {"done": 0, "running": 0, "failed": 0, "pending": 0}
+        unsealed_pending = 0      # a sealed arm's pending review waits on no quota
+        arms = (exp.spec or {}).get("arms") or {}
         for uid in exp.unit_ids():
             st = exp.replay_state(uid).get("status") or "pending"
             if st == "running" and not alive:
                 st = "pending"
             c[st] += 1
+            if st == "pending" and not sealed(arms.get(uid.split(".")[1]) or {}):
+                unsealed_pending += 1
             if st == "done":
                 js = exp.judge_state(exp.key_of(uid)).get("status") or "pending"
                 if js == "running" and not alive:
                     js = "pending"
                 j[js] += 1
         settled = read_json(exp.settled_marker())
-        wait = (c["pending"] + j["pending"]) if (alive and paused) else 0
+        wait = (unsealed_pending + j["pending"]) if (alive and paused) else 0
         what = "reviews" if (exp.spec or {}).get("mode") == PLAIN else "replays"
         line = (f"{name}: {what} {c['done']} done {c['running']} running {c['failed']} failed "
                 f"{c['pending']} pending of {sum(c.values())}; "

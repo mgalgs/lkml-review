@@ -13,7 +13,12 @@ fetched back into the project, then summary.json last. run-tail.json
 (seconds) stretches the gap between exit-code and the rest, the window in
 which exit-code is on disk but the run is not over. Like the real
 `status --json`, a run dir with no summary.json yet gets a state-only
-stand-in and exit 0, not an error."""
+stand-in and exit 0, not an error.
+
+Like the real launcher, it refuses --model-endpoint unless the run is
+--harness pi --network sealed. A pi run reports a zero cost. review-hold.json
+(seconds) keeps a review run going before it writes review.md, so a test
+can see how many ran at once; review-end.log records when each one ended."""
 import hashlib
 import json
 import os
@@ -77,6 +82,11 @@ def ctlfile(name, default):
 
 
 branch = opt("--branch")
+if "--model-endpoint" in a and (opt("--harness") != "pi" or opt("--network") != "sealed"):
+    with open(os.path.join(ctl, "endpoint-refused.log"), "a") as f:
+        f.write(json.dumps(a) + "\n")
+    sys.stderr.write("Error: --model-endpoint needs --harness pi --network sealed\n")
+    sys.exit(2)
 ev = opt("--attach-dir")
 reviewer = branch.startswith("sbx-lkml-review-")
 # The real launcher refuses an attach dir or handoff outside the scratch root
@@ -152,17 +162,20 @@ def finish_review():
     outcome = ctlfile("outcome.json", {}).get(f"{case}.{arm}", ["missed"] * 99)[rep - 1]
     blocking = ctlfile("blocking.json", {}).get(f"{case}.{arm}", [[]] * 99)[rep - 1]
     raised = ctlfile("raised.json", {}).get(f"{case}.{arm}", ["blocking"] * 99)[rep - 1]
+    time.sleep(ctlfile("review-hold.json", 0))
     review = os.path.join(run_dir, "outbox", "review.md")
     if mode == "empty":
         open(review, "w").close()
     elif mode != "noreview":
         open(review, "w").write(f"From: not-a-header\n\nReview text.\noutcome: {outcome}\n"
                                 f"raised: {raised}\nblocking: {','.join(blocking)}\n")
-    codex = opt("--harness") == "codex"
-    summary = {"exit_code": 0, "cost_usd": None if codex else 2.5,
-               "total_cost_usd": None if codex else 2.5, "duration_seconds": 100 + rep,
+    cost = {"codex": None, "pi": 0}.get(opt("--harness"), 2.5)
+    summary = {"exit_code": 0, "cost_usd": cost,
+               "total_cost_usd": cost, "duration_seconds": 100 + rep,
                "usage": {"input_tokens": 1000, "output_tokens": 200}}
     end_run(summary)
+    with open(os.path.join(ctl, "review-end.log"), "a") as f:
+        f.write(json.dumps({"t": time.time(), "branch": branch, "unit": unit}) + "\n")
 
 
 def fetch_branch():
