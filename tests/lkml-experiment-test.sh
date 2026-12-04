@@ -639,6 +639,10 @@ printf 'Review {base}..{head}; served from MODEL-A.example.\n' > "$tmp/review-pr
 label="pi: refuses a review prompt naming a pi arm's endpoint host"; check pbad pihostleak "s|^review_prompt: .*|review_prompt: $tmp/review-prompt-host.md|" "names arm '$ARM_P's endpoint host; no reviewer or judge may see it"
 printf '# Cover\n\nbenchmarked on model-b.example:8443\n' > "$tmp/cover-host.md"
 label="pi: refuses a cover naming a pi arm's endpoint host"; check pbad picoverleak "s|cover: $tmp/cover.md|cover: $tmp/cover-host.md|" "cover-host.md: names arm '$ARM_Q's endpoint host"
+label='pi: refuses max_concurrency 0'; check pbad mc0 "s|model: open-weights-a, |model: open-weights-a, max_concurrency: 0, |" "arms.$ARM_P.max_concurrency: must be an integer >= 1"
+label='pi: refuses a max_concurrency that is no integer'; check pbad mcstr "s|effort: high}|effort: high, max_concurrency: two}|" "arms.$ARM_A.max_concurrency: must be an integer >= 1"
+sed "s|effort: high}|effort: high, max_concurrency: 2}|" "$R/good.yaml" > "$R/good-mc.yaml"
+label='pi: accepts max_concurrency on any arm'; check runit validate "$R/good-mc.yaml"
 mkspec "$R/replay.yaml" valid host 2
 sed '/^seed:/a review_prompt: x.md' "$R/replay.yaml" > "$R/bad-rprp.yaml"
 label='a replay spec refuses review_prompt'; check bash -c "! python3 -I '$exp_py' --root '$R' validate '$R/bad-rprp.yaml' 2>&1 | grep -q '^ok' && python3 -I '$exp_py' --root '$R' validate '$R/bad-rprp.yaml' 2>&1 | grep -q 'review_prompt: only with mode plain-review'"
@@ -915,6 +919,7 @@ label='T: no runner branch left'; check no_runner_branches
 # still launch while the claude arm's reviews and every judge wait.
 world v
 mkpi "$R/queue/v.yaml" plain-pi 2
+sed -i 's/model: open-weights-a, /model: open-weights-a, max_concurrency: 1, /' "$R/queue/v.yaml"
 printf '0.4\n' > "$CTL/review-hold.json"
 touch "$CTL/pause"
 python3 -I "$exp_py" --root "$R" run > "$R/run.out" 2>&1 &
@@ -936,6 +941,27 @@ rm -f "$CTL/pause"
 wait "$pid"; rc=$?
 label='V: the runner finishes once the gate opens'; check bash -c "[[ $rc -eq 0 ]] && python3 -I '$exp_py' --root '$R' status | grep -q 'plain-pi: reviews 12 done 0 running 0 failed 0 pending of 12; judges 12 done'"
 label='V: one pause line and one resume line'; check test "$(grep -c 'quota gate: paused' "$R/run.out")" -eq 1 -a "$(grep -c 'quota gate: resumed' "$R/run.out")" -eq 1
+# max_overlap <arm>...: the most of those arms' review runs going at once,
+# from the stub's start and end times.
+max_overlap() {
+    python3 -I - "$CTL/review.log" "$CTL/review-end.log" "$@" <<'PY'
+import json, sys
+slog, elog, *arms = sys.argv[1:]
+end = {json.loads(l)['branch']: json.loads(l)['t'] for l in open(elog)}
+ev = []
+for r in (json.loads(l) for l in open(slog)):
+    if r['unit'].split('.')[1] in arms:
+        ev += [(r['t'], 1), (end[r['branch']], -1)]
+n = best = 0
+for _, d in sorted(ev, key=lambda e: (e[0], e[1])):
+    n += d
+    best = max(best, n)
+print(best)
+PY
+}
+label='V: the capped pi arm never had more than one review running'; check test "$(max_overlap "$ARM_P")" -eq 1
+label='V: the other pi arm ran several at once'; check test "$(max_overlap "$ARM_Q")" -ge 2
+label='V: the capped arm ran beside the others'; check test "$(max_overlap "$ARM_P" "$ARM_Q")" -ge 3
 label='V: no launch was refused for its endpoint flag'; check test ! -e "$CTL/endpoint-refused.log"
 label='V: each pi review ran sealed against its own endpoint, the claude ones unchanged'; check python3 -I - "$CTL/review.log" "$head_sha" "$tmp/work" "$project" "$ARM_P" "$EP_P" "$ARM_Q" "$EP_Q" <<'PY'
 import json, os, sys
@@ -980,6 +1006,46 @@ for fn in os.listdir(d):
 PY
 label='V: run dirs cleaned up'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"
 label='V: no runner branch left'; check no_runner_branches
+
+# ---- scenario W: a capped arm's run in flight across a restart ---------------
+# The restart harvests the capped arm's run still going, and counts it: no
+# fresh review of that arm launches beside it.
+world w
+mkpi "$R/queue/w.yaml" plain-pi-restart 2
+# The capped arm alone, so no other arm's units take the global slots first.
+sed -i -e 's/model: open-weights-a, /model: open-weights-a, max_concurrency: 1, /' \
+    -e "/^  $ARM_Q:/d" -e "/^  $ARM_A:/d" "$R/queue/w.yaml"
+printf '1.5\n' > "$CTL/review-detach.json"
+python3 -I "$exp_py" --root "$R" run > "$R/run1.out" 2>&1 &
+pid=$!
+for _ in $(seq 1 300); do grep -q "\.$ARM_P\." "$CTL/review.log" 2>/dev/null && break; sleep 0.05; done
+sleep 0.3
+kill -TERM "$pid"; wait "$pid"
+label="W: the capped arm's run was left in flight by the stop"; check python3 -I - "$R/plain-pi-restart/state/replay" "$ARM_P" <<'PY'
+import json, os, sys
+d, arm = sys.argv[1:]
+assert any(json.load(open(os.path.join(d, fn))).get('inflight') for fn in os.listdir(d) if f'.{arm}.' in fn)
+PY
+# Rank the run in flight last, so the restart meets the arm's fresh units
+# first: the cap must count a run in flight before its resume is reached.
+python3 -I - "$R/plain-pi-restart" "$ARM_P" <<'PY'
+import json, os, sys
+d, arm = sys.argv[1:]
+keys = json.load(open(f'{d}/keys.json'))
+top = max(v['rank'] for v in keys.values())
+for k, v in keys.items():
+    sp = f"{d}/state/replay/{v['unit']}.json"
+    st = json.load(open(sp)) if os.path.exists(sp) else {}
+    if st.get('inflight') and f'.{arm}.' in v['unit']:
+        top += 1
+        v['rank'] = top
+assert top > max(range(len(keys))), keys
+json.dump(keys, open(f'{d}/keys.json', 'w'))
+PY
+runit run > "$R/run2.out" 2>&1; rc=$?
+label='W: the restart exits 0 with every review done'; check bash -c "[[ $rc -eq 0 ]] && python3 -I '$exp_py' --root '$R' status | grep -q 'reviews 4 done 0 running 0 failed'"
+label="W: the restart resumed the capped arm's run"; check grep -q "review plain-pi-restart/[a-z0-9]*\.$ARM_P\.[0-9] resumed" "$R/run2.out"
+label='W: the capped arm never had more than one review running, across the restart'; check test "$(max_overlap "$ARM_P")" -eq 1
 
 # ---- scenario J: a root outside the scratch root ------------------------
 # fork-sandbox run (and fs-stub) takes judge evidence and handoffs only from

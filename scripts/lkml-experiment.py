@@ -336,7 +336,8 @@ REPLAY_ONLY_KEYS = ("seat", "fork_sandbox", "k8s", "review_target_mode", "thinki
                     "control_arm", "test_arm")
 PLAIN_CASE_KEYS = ("id", "kind", "review_sha", "base_sha", "defects", "cover")
 PLAIN_ONLY_CASE_KEYS = ("base_sha", "cover")
-PLAIN_ARM_KEYS = ("harness", "model", "effort", "codex_args", "review_prompt", "endpoint")
+PLAIN_ARM_KEYS = ("harness", "model", "effort", "codex_args", "review_prompt", "endpoint",
+                  "max_concurrency")
 # A pi arm runs sealed against a self-hosted OpenAI-compatible endpoint: it
 # spends no paid account, so its launch does not consult the quota gate.
 SEALED_HARNESSES = ("pi",)
@@ -421,7 +422,13 @@ def check_plain_arms(arms, spec, errors, path_of):
             errors.append(f"{where}.model: " + (f"required for harness {harness}" if model is None
                                                 else "a non-empty string"))
         entry = {"harness": harness, "model": model, "effort": None, "codex_args": None,
-                 "review_prompt": None, "endpoint": None}
+                 "review_prompt": None, "endpoint": None, "max_concurrency": None}
+        mc = a.get("max_concurrency")
+        if mc is not None:
+            if not isinstance(mc, int) or isinstance(mc, bool) or mc < 1:
+                errors.append(f"{where}.max_concurrency: must be an integer >= 1")
+            else:
+                entry["max_concurrency"] = mc
         endpoint = a.get("endpoint")
         if harness == "pi":
             reason = endpoint_error(endpoint)
@@ -2158,6 +2165,13 @@ class Runner:
     def running(self, kind, name=None):
         return sum(1 for (k, n, _) in self.threads if k == kind and (name is None or n == name))
 
+    def arm_load(self, exp, arm):
+        """An arm's producers running: watched by this runner, or launched
+        by an earlier one and in flight still, not yet resumed."""
+        units = {u for (k, n, u) in self.threads if k == "replay" and n == exp.name}
+        units |= {u for u in exp.unit_ids() if exp.replay_state(u).get("inflight")}
+        return sum(1 for u in units if u.split(".")[1] == arm)
+
     def replay_candidates(self):
         for exp in self.exps.values():
             if os.path.exists(exp.settled_marker()):
@@ -2254,6 +2268,13 @@ class Runner:
                 log(f"review {exp.name}/{uid} resumed: harvesting the run already in flight")
                 self.spawn("replay", exp, uid, lambda e=exp, u=uid, i=inflight:
                            resume_producer(e, self.cfg, u, i, self.stop))
+                continue
+            # The arm's own cap, a further limit inside the global and
+            # per-experiment ones: skip to the next candidate, so other
+            # arms keep launching. A resume above is never held by it (its
+            # run is already going, and already counted).
+            arm_cap = exp.spec["arms"][uid.split(".")[1]].get("max_concurrency") if plain else None
+            if arm_cap and self.arm_load(exp, uid.split(".")[1]) >= arm_cap:
                 continue
             interval = exp.spec["launch_interval"]
             if interval is None:
