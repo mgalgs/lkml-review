@@ -456,7 +456,7 @@ work_root: /var/tmp/claude-scratch/lkml-experiment   # replay work dirs, judge s
 replay_concurrency: 2
 judge_concurrency: 4
 launch_interval: 60       # minimum seconds between successive replay launches
-quota_gate: /path/to/command   # exit 0 = go; run before EVERY launch
+quota_gate: /path/to/command   # exit 0 = go; run before every paid launch
 quota_interval: 300       # seconds between re-checks while paused
 on_settle: /path/to/command    # run once per experiment: <name> <report-path>
 fork_runs_root: /var/tmp/claude-scratch/forks   # fork-sandbox run dirs are removed only inside this
@@ -466,8 +466,11 @@ fork_runs_root: /var/tmp/claude-scratch/forks   # fork-sandbox run dirs are remo
 can only lower its own share. The launch interval exists because concurrent
 launches share a host-side push slot cap, and a launch that waits too long
 fails. The quota gate is any command: while it exits non-zero the runner
-launches nothing, re-checks every `quota_interval`, and logs one line on
-pausing and one on resuming. With no gate configured there is none. The
+launches no judge, replay or paid reviewer, re-checks every
+`quota_interval`, and logs one line on pausing and one on resuming. A
+sealed plain-review arm (`harness: pi`, below) spends no paid account and
+never asks the gate: its reviews launch while the gate is paused. With no
+gate configured there is none. The
 on-settle command runs at most once per experiment, after `results.md` is
 written (a marker is written first, so a crash between the two skips the
 hook rather than repeating it).
@@ -526,11 +529,20 @@ Its unit is not a replay but one `fork-sandbox run --wait` per case, arm
 and rep:
 
 ```
-fork-sandbox run --wait --wait-timeout <timeout> --harness <h> [--model <m>]
-    [--effort <e> | --codex-args <a>] --branch sbx-lkml-review-<key>[-r<n>]
-    --checkout <review_sha> --no-services [--attach-dir <dir with pr.md>]
-    <project> <rendered prompt>
+fork-sandbox run --wait --wait-timeout <timeout> --harness <h> [--network sealed]
+    [--model <m>] [--model-endpoint <url>] [--effort <e> | --codex-args <a>]
+    --branch sbx-lkml-review-<key>[-r<n>] --checkout <review_sha> --no-services
+    [--attach-dir <dir with pr.md>] <project> <rendered prompt>
 ```
+
+`--network sealed` and `--model-endpoint` are a pi arm's only: a sealed pi
+session against the self-hosted OpenAI-compatible endpoint the arm names,
+for that run only. Two pi arms in one experiment may point at two
+different servers. Claude and codex arms' argv carries neither. A pi arm
+needs a fork-sandbox whose `run` takes `--model-endpoint`; an older one
+refuses the flag, and each such review fails as an attempt (no run dir)
+until its retries run out. fork-sandbox, not this runner, probes the
+endpoint's health.
 
 The handoff is the arm's review prompt with `{base}` and `{head}` replaced
 by the case's full shas, written to `<work_root>/review/<key>/handoff.md`;
@@ -541,12 +553,20 @@ arm. The result is the run's `outbox/review.md`: a run without a non-empty
 one is a failed attempt, retried up to `replay_retries` and then failed.
 Harvest keeps it as `<name>/replays/<unit>/review.md` and records the
 run's exit code and, from `fork-sandbox status --json <run-dir>`, its wall
-time, cost (`cost_usd`, null for codex) and token counts. The judge reads
+time, cost (`cost_usd`, null for codex, as reported for a sealed pi run:
+zero or null, never invented) and token counts. The judge reads
 that file verbatim as `review.md` (no mail headers to strip) beside the
 rubric and the case's defects, exactly as for a replay.
 
 The units go through the replay scheduler: the same concurrency, quota
-gate, launch spacing and stop semantics. As for a judge, a reviewer run's
+gate, launch spacing and stop semantics, except that a pi arm's reviews do
+not ask the quota gate. An arm's `max_concurrency` is a further cap inside
+the global and per-experiment `replay_concurrency`: a unit whose arm
+already has that many reviews running is skipped and the next candidate
+considered, so other arms keep launching. A run an earlier runner left in
+flight counts toward its arm's total from the restart on, before its
+resume is reached; the resume itself is never held by the cap. Use it for
+a server with fewer production slots than the global cap. As for a judge, a reviewer run's
 dir is recorded the moment the launcher prints it, so a restart harvests
 a run that finished, or is still going, while the runner was down rather
 than paying for another.
@@ -565,6 +585,11 @@ arms:                          # label -> reviewer; labels never reach a reviewe
     harness: codex
     model: some-codex-model
     review_prompt: prompts/review-terse.md   # this arm's own prompt, over the spec's
+  fourth:                      # a sealed pi session against a self-hosted server
+    harness: pi
+    model: open-model-a        # passed verbatim as --model
+    endpoint: http://model-a.example:8001/v1
+    max_concurrency: 1         # optional, any arm: never more than 1 running
 cases:
   - id: esc1
     kind: escape
@@ -590,18 +615,22 @@ Validation, beyond the common keys:
   `cut`, `session`, `context`, `attachments_dir` and
   `allow_missing_attachments`. A replay spec refuses `review_prompt`, and
   a replay case `base_sha` and `cover`;
-- an arm names `harness` (`claude` or `codex`); `model` is required for
-  claude and passed through verbatim; a codex arm may leave it out, and is
-  then launched with no `--model` so codex runs on the account's default
-  (an account can refuse a pinned model). `effort` is for claude only,
-  `codex_args` for codex only;
+- an arm names `harness` (`claude`, `codex` or `pi`); `model` is required
+  for claude and pi and passed through verbatim; a codex arm may leave it
+  out, and is then launched with no `--model` so codex runs on the
+  account's default (an account can refuse a pinned model). `effort` is
+  for claude only, `codex_args` for codex only, `endpoint` for pi only and
+  required there: an `http://` or `https://` URL with a host;
+- `max_concurrency`, on any arm, is an integer >= 1;
 - an arm's own `review_prompt` overrides the spec's; every arm must end
   up with one, and every prompt an arm uses must contain both `{base}`
   and `{head}`;
 - a case's `review_sha` and `base_sha` are full 40-hex commits in the
   project, different, the base an ancestor of the head;
 - no arm label may appear, as a word, in a prompt, cover, rubric or
-  defects file.
+  defects file; nor, anywhere and in any case, a pi arm's endpoint host or
+  model id. The endpoint and model reach only the launcher's flags, never
+  the rendered prompt, attach dir, branch name or judge handoff.
 
 The bar is report-only: no PASS or FAIL. `report` prints
 `VERDICT: REPORT-ONLY` and the summary, in which each escape defect is
@@ -615,8 +644,12 @@ has, per case and defect, each arm's caught / partly / missed and how
 many catches were raised `blocking` (the judge's `raised_as`); per
 control case, each arm's other blocking points by call; and per arm, the
 reviewer runs' cost and wall time totals, with runs that report no cost
-counted apart rather than as $0. `status` counts this mode's units as
-reviews.
+counted apart rather than as $0. `results.md`'s arm table shows each
+arm's harness, model, endpoint (host:port, a pi arm's only), effort or
+codex args and `max_concurrency`; `report` prints each arm's harness and
+model, and a pi arm's endpoint, before the summary. `status` counts this
+mode's units as reviews, and a pi arm's pending reviews are not counted
+as waiting on the quota gate.
 
 Tests: `tests/lkml-experiment-test.sh` (stubs for the replay script and
 `fork-sandbox`; no model, cluster or network).

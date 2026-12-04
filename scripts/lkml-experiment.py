@@ -19,7 +19,13 @@ one ordinary, whole-PR review catch the defects that escaped the panel?
 Its unit is not a replay but one `fork-sandbox run --wait` per case, arm
 and rep, told by the spec's (or the arm's own) review_prompt to review
 base..head and write outbox/review.md. An arm there is a reviewer
-(harness claude or codex, a model, effort or codex_args). The reviews go
+(harness claude or codex, a model, effort or codex_args; or harness pi,
+a model and an endpoint: a sealed pi session against that self-hosted
+OpenAI-compatible server, `--network sealed --model-endpoint <url>`).
+A pi arm spends no paid account, so its launches skip the quota gate;
+any arm may set max_concurrency, a cap on its own running reviews inside
+the global ones. Neither an arm's label nor a pi arm's endpoint host or
+model id may appear in anything a reviewer or judge reads. The reviews go
 through the same blind judges, and the report is report-only: per escape
 defect, REACHABLE when one arm catches it on at least reachable_min reps.
 
