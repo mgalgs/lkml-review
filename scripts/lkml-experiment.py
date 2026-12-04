@@ -342,8 +342,8 @@ REPLAY_ONLY_KEYS = ("seat", "fork_sandbox", "k8s", "review_target_mode", "thinki
                     "control_arm", "test_arm")
 PLAIN_CASE_KEYS = ("id", "kind", "review_sha", "base_sha", "defects", "cover")
 PLAIN_ONLY_CASE_KEYS = ("base_sha", "cover")
-PLAIN_ARM_KEYS = ("harness", "model", "effort", "codex_args", "review_prompt", "endpoint",
-                  "max_concurrency")
+PLAIN_ARM_KEYS = ("harness", "model", "effort", "codex_args", "pi_args", "review_prompt",
+                  "endpoint", "max_concurrency")
 # A pi arm runs sealed against a self-hosted OpenAI-compatible endpoint: it
 # spends no paid account, so its launch does not consult the quota gate.
 SEALED_HARNESSES = ("pi",)
@@ -428,7 +428,8 @@ def check_plain_arms(arms, spec, errors, path_of):
             errors.append(f"{where}.model: " + (f"required for harness {harness}" if model is None
                                                 else "a non-empty string"))
         entry = {"harness": harness, "model": model, "effort": None, "codex_args": None,
-                 "review_prompt": None, "endpoint": None, "max_concurrency": None}
+                 "pi_args": None, "review_prompt": None, "endpoint": None,
+                 "max_concurrency": None}
         mc = a.get("max_concurrency")
         if mc is not None:
             if not isinstance(mc, int) or isinstance(mc, bool) or mc < 1:
@@ -447,7 +448,7 @@ def check_plain_arms(arms, spec, errors, path_of):
         if a.get("review_prompt") is not None:
             # This arm's own prompt, over the spec-level one.
             entry["review_prompt"] = path_of(a["review_prompt"], f"{where}.review_prompt")
-        for k, owner in (("effort", "claude"), ("codex_args", "codex")):
+        for k, owner in (("effort", "claude"), ("codex_args", "codex"), ("pi_args", "pi")):
             if a.get(k) is None:
                 continue
             if harness != owner:
@@ -1539,6 +1540,8 @@ def producer_argv(cfg, spec, case, arm, branch, handoff, attach):
         argv += ["--effort", a["effort"]]
     if a.get("codex_args"):
         argv += ["--codex-args", a["codex_args"]]
+    if a.get("pi_args"):
+        argv += ["--pi-args", a["pi_args"]]
     argv += ["--branch", branch, "--checkout", case["review_sha"], "--no-services"]
     if attach:
         argv += ["--attach-dir", attach]
@@ -1820,7 +1823,7 @@ def render_plain_report(exp):
     for arm, a in spec["arms"].items():
         out.append(f"| {arm} | {a['harness']} | {a['model'] or 'account default'} | "
                    f"{endpoint_host(a['endpoint']) if a.get('endpoint') else '-'} | "
-                   f"{a.get('effort') or a.get('codex_args') or '-'} | "
+                   f"{a.get('effort') or a.get('codex_args') or a.get('pi_args') or '-'} | "
                    f"{a.get('max_concurrency') or '-'} |")
     out += ["", "## Summary", ""] + lines
     out += ["", "## Defects caught / partly / missed (of reps), and catches raised blocking", "",

@@ -106,7 +106,7 @@ seed: fixed-seed
 review_prompt: $tmp/review-prompt.md
 arms:
   $ARM_P: {harness: pi, model: open-weights-a, endpoint: "$EP_P"}
-  $ARM_Q: {harness: pi, model: open-weights-b, endpoint: "$EP_Q"}
+  $ARM_Q: {harness: pi, model: open-weights-b, endpoint: "$EP_Q", pi_args: "--thinking high"}
   $ARM_A: {harness: claude, model: claude-model-x, effort: high}
 cases:
   - {id: esc1, kind: escape, review_sha: $head_sha, base_sha: $sha, defects: $tmp/defects.md, cover: $tmp/cover.md}
@@ -639,6 +639,7 @@ printf 'Review {base}..{head}; served from MODEL-A.example.\n' > "$tmp/review-pr
 label="pi: refuses a review prompt naming a pi arm's endpoint host"; check pbad pihostleak "s|^review_prompt: .*|review_prompt: $tmp/review-prompt-host.md|" "names arm '$ARM_P's endpoint host; no reviewer or judge may see it"
 printf '# Cover\n\nbenchmarked on model-b.example:8443\n' > "$tmp/cover-host.md"
 label="pi: refuses a cover naming a pi arm's endpoint host"; check pbad picoverleak "s|cover: $tmp/cover.md|cover: $tmp/cover-host.md|" "cover-host.md: names arm '$ARM_Q's endpoint host"
+label='pi: refuses pi_args on a claude arm'; check pbad clpiargs 's/effort: high}/pi_args: "--thinking low"}/' "arms.$ARM_A.pi_args: only for harness pi"
 label='pi: refuses max_concurrency 0'; check pbad mc0 "s|model: open-weights-a, |model: open-weights-a, max_concurrency: 0, |" "arms.$ARM_P.max_concurrency: must be an integer >= 1"
 label='pi: refuses a max_concurrency that is no integer'; check pbad mcstr "s|effort: high}|effort: high, max_concurrency: two}|" "arms.$ARM_A.max_concurrency: must be an integer >= 1"
 sed "s|effort: high}|effort: high, max_concurrency: 2}|" "$R/good.yaml" > "$R/good-mc.yaml"
@@ -968,7 +969,8 @@ label='V: each pi review ran sealed against its own endpoint, the claude ones un
 import json, os, sys
 log, head, work, project, arm_p, ep_p, arm_q, ep_q = sys.argv[1:]
 flags = {arm_p: ['--harness', 'pi', '--network', 'sealed', '--model', 'open-weights-a', '--model-endpoint', ep_p],
-         arm_q: ['--harness', 'pi', '--network', 'sealed', '--model', 'open-weights-b', '--model-endpoint', ep_q]}
+         arm_q: ['--harness', 'pi', '--network', 'sealed', '--model', 'open-weights-b', '--model-endpoint', ep_q,
+                '--pi-args', '--thinking high']}
 rows = [json.loads(l) for l in open(log)]
 assert len(rows) == 12 and len({r['unit'] for r in rows}) == 12, len(rows)
 for r in rows:
@@ -1007,7 +1009,7 @@ for fn in os.listdir(d):
 PY
 runit report plain-pi > "$R/report.out" 2>&1
 label="V: report names each arm's harness and model, and a pi arm's endpoint as host:port"; check bash -c "grep -qx 'arm $ARM_P: harness pi, model open-weights-a, endpoint model-a.example:8001' '$R/report.out' && grep -qx 'arm $ARM_Q: harness pi, model open-weights-b, endpoint model-b.example:8443' '$R/report.out' && grep -qx 'arm $ARM_A: harness claude, model claude-model-x' '$R/report.out'"
-label="V: results.md's arm table shows each pi arm's endpoint and cap"; check bash -c "grep -qF '| $ARM_P | pi | open-weights-a | model-a.example:8001 | - | 1 |' '$R/plain-pi/results.md' && grep -qF '| $ARM_Q | pi | open-weights-b | model-b.example:8443 | - | - |' '$R/plain-pi/results.md' && grep -qF '| $ARM_A | claude | claude-model-x | - | high | - |' '$R/plain-pi/results.md'"
+label="V: results.md's arm table shows each pi arm's endpoint and cap"; check bash -c "grep -qF '| $ARM_P | pi | open-weights-a | model-a.example:8001 | - | 1 |' '$R/plain-pi/results.md' && grep -qF '| $ARM_Q | pi | open-weights-b | model-b.example:8443 | --thinking high | - |' '$R/plain-pi/results.md' && grep -qF '| $ARM_A | claude | claude-model-x | - | high | - |' '$R/plain-pi/results.md'"
 label="V: results.md totals a pi arm's reported zero cost as 0.00, not unknown"; check bash -c "grep -qF '| $ARM_P | 4 | 0 | 0.00 | 0 |' '$R/plain-pi/results.md' && grep -qF '| $ARM_A | 4 | 0 | 10.00 | 0 |' '$R/plain-pi/results.md'"
 label='V: neither results.md nor report carries an endpoint path or scheme'; check bash -c "! grep -q -e '/v1' -e 'http' '$R/plain-pi/results.md' '$R/report.out'"
 label='V: run dirs cleaned up'; check bash -c "[[ -z \$(ls -A '$CTL/reviewruns') && -z \$(ls -A '$CTL/judgeruns') ]]"

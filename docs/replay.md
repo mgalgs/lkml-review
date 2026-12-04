@@ -589,6 +589,7 @@ arms:                          # label -> reviewer; labels never reach a reviewe
     harness: pi
     model: open-model-a        # passed verbatim as --model
     endpoint: http://model-a.example:8001/v1
+    pi_args: "--thinking high" # optional, pi only: passed verbatim as --pi-args
     max_concurrency: 1         # optional, any arm: never more than 1 running
 cases:
   - id: esc1
@@ -620,7 +621,9 @@ Validation, beyond the common keys:
   out, and is then launched with no `--model` so codex runs on the
   account's default (an account can refuse a pinned model). `effort` is
   for claude only, `codex_args` for codex only, `endpoint` for pi only and
-  required there: an `http://` or `https://` URL with a host;
+  required there: an `http://` or `https://` URL with a host. `pi_args`,
+  for pi only, is passed verbatim as `--pi-args` (e.g. `--thinking high`
+  for a server that refuses pi's default reasoning effort);
 - `max_concurrency`, on any arm, is an integer >= 1;
 - an arm's own `review_prompt` overrides the spec's; every arm must end
   up with one, and every prompt an arm uses must contain both `{base}`
