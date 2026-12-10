@@ -3812,6 +3812,384 @@ run_case sub12
 check "(sub12) a main thread never reports digest_blocking" "null" "$(j .digest_blocking)"
 check "(sub12) and converges as before" "CONVERGED SIGNED-OFF" "$(jr '.status + " " + .verdict')"
 
+printf '\n== Ensemble pass: a sub-panel that gates sign-off (X-Lkml-Ensemble) ==\n'
+# An opted-in main thread signs off only once an ensemble pass on its
+# frozen head has finished and its digest owes nothing. The thread below
+# is green(): v1 at A (root Frozen-Head A), every seat positive, the
+# secretary CONVERGED SIGNED-OFF at seq 20 (10:20). The opener's marker,
+# the relayed digest and the operator's lines follow it. Times are pinned
+# with --now; a message's Date is 10:<seq> unless set.
+cat >> "$work/fx.py" <<'FX'
+
+OPENER = "@ensemble-opener"
+CH1 = "1111aaaa-0000-4000-8000-000000000001"
+CH2 = "2222bbbb-0000-4000-8000-000000000002"
+ADV = "3333cccc-0000-4000-8000-000000000003"
+BASE = sha("e")
+
+def ens_green(value="required", base=BASE, sha_=A):
+    e = green(sha=sha_)
+    if base:
+        e[0]["body"] += "\nBase: " + base
+    if value is not None:
+        e[0]["headers"].append(["X-Lkml-Ensemble", value])
+    return e
+
+def marker(seq, child=CH1, sha_=A, attempt=1, frm=OPENER, value=None, date=None):
+    m = msg(seq, frm, "Ensemble pass started.", to=["@operator"],
+            extra=[["X-Lkml-Ensemble-Started",
+                    value or "%s %s %d" % (child, sha_, attempt)]])
+    if date:
+        m["date"] = date
+    return m
+
+def ens_digest(seq, items=("N1",), child=CH1, sha_=A, n=None, incomplete=None,
+               frm="@relay", digest_of="d0d0d0d0", extra_lines=()):
+    lines = ["Ensemble digest.", ""]
+    for it in items:
+        lines += ["### %s. summary of %s" % (it, it), "detail", ""]
+    lines += list(extra_lines)
+    if n is None:
+        n = str(sum(1 for it in items if it.startswith("B")))
+    if n != "":
+        lines.append("Digest-Blocking: %s" % n)
+    if incomplete is not None:
+        lines.append("Digest-Incomplete: " + incomplete)
+    return msg(seq, frm, "\n".join(lines), sha=sha_, to=["@pr-author"],
+               extra=[["X-Lkml-Sub-Panel", child], ["X-Lkml-Digest-Of", digest_of]])
+
+def op(seq, body, frm="@operator"):
+    return msg(seq, frm, body, to=["@pr-author"])
+FX
+ens() { jr ".ensemble.$1"; }
+ensj() { jq -c ".ensemble.$1" <<<"$OUT"; }
+N0=2026-03-02T10:30:00Z
+
+gen ens0 <<'PY'
+write(D, export(green()), status())
+PY
+run_case ens0 --now "$N0"
+check "(ens0) no opt-in: ensemble and pending_reason are null" "null null" "$(j .ensemble) $(j .pending_reason)"
+check "(ens0) and it converges as before" "CONVERGED SIGNED-OFF []" "$(jr '.status + " " + .verdict') $(j .reasons)"
+gen ens0b <<'PY'
+e = green()
+e[0]["body"] += "\nBase: " + BASE
+write(D, export(e + [marker(21), ens_digest(22, items=("B1",))]), status())
+PY
+run_case ens0b --now "$N0"
+check "(ens0b) no opt-in: a marker and a blocking digest change nothing" "CONVERGED SIGNED-OFF null" \
+    "$(jr '.status + " " + .verdict') $(j .ensemble)"
+
+gen ens1 <<'PY'
+write(D, export(ens_green()), status())
+PY
+run_case ens1 --now "$N0"
+check "(ens1) missing: PENDING, no verdict" "PENDING null" "$(jr .status) $(jr .verdict)"
+check "(ens1) pending_reason" "ensemble-pass-missing" "$(jr .pending_reason)"
+check "(ens1) state/sha/base" "missing $(printf 'a%.0s' $(seq 40)) $(printf 'e%.0s' $(seq 40))" "$(ens state) $(ens sha) $(ens base)"
+check "(ens1) the clock runs from the secretary's CONVERGED" "2026-03-02T10:20:00Z" "$(ens clock_from)"
+check "(ens1) no attempt, child, digest" "null null null null" "$(ens attempt) $(ens child_thread) $(ens digest_message_id) $(ens started_at)"
+check "(ens1) empty lists" '[] [] [] []' "$(ensj blocking_open) $(ensj questions_open) $(ensj overruled) $(ensj digests)"
+reason_has "(ens1) the reason says what is awaited" "awaiting the ensemble pass on aaaaaaaa"
+run_case ens1 --now 2026-03-02T11:49:00Z
+check "(ens1) 89 minutes after the secretary: still PENDING" "PENDING" "$(jr .status)"
+run_case ens1 --now 2026-03-02T11:51:00Z
+check "(ens1) 91 minutes after the secretary: FAILED" "FAILED null null" "$(jr .status) $(jr .verdict) $(jr .pending_reason)"
+# state failed, not missing: the operator's re-run opens the next attempt
+# only on a failed pass.
+check "(ens1) the state is failed" "failed" "$(ens state)"
+reason_has "(ens1) named" "never started: no X-Lkml-Ensemble-Started"
+
+# A carry converges on the pushed head with the secretary's trailer from
+# v1 (10:20); the clock must run from the push (10:30), not the trailer,
+# or a carry would land already out of time.
+gen ens1c <<'PY'
+e = [frozen_root()] + panel_positive(sha=F) + [sec(20, "CONVERGED", 1, "SIGNED-OFF", F, 1)]
+e[0]["headers"].append(["X-Lkml-Ensemble", "required"])
+up = upstream(30, H, mode="carry", to=["@operator"])
+up["body"] += "\nBase: " + BASE
+e.append(up)
+write(D, export(e), status(sha=F, ver=1))
+PY
+run_case ens1c --now 2026-03-02T11:51:00Z
+check "(ens1c) carry: 91 min after the trailer, 81 after the push: PENDING" \
+    "PENDING ensemble-pass-missing missing" "$(jr .status) $(jr .pending_reason) $(ens state)"
+check "(ens1c) the clock runs from the push" "2026-03-02T10:30:00Z" "$(ens clock_from)"
+check "(ens1c) sha and base from the push" "$(printf '1%.0s' $(seq 40)) $(printf 'e%.0s' $(seq 40))" "$(ens sha) $(ens base)"
+run_case ens1c --now 2026-03-02T12:01:00Z
+check "(ens1c) 91 minutes after the push: FAILED, state failed" "FAILED failed" "$(jr .status) $(ens state)"
+
+gen ens2 <<'PY'
+write(D, export(ens_green() + [marker(21)]), status())
+PY
+run_case ens2 --now "$N0"
+check "(ens2) running: PENDING" "PENDING ensemble-pass-running running" "$(jr .status) $(jr .pending_reason) $(ens state)"
+check "(ens2) attempt, child, started_at" "1 $(printf '%s' 1111aaaa-0000-4000-8000-000000000001) 2026-03-02T10:21:00Z" \
+    "$(ens attempt) $(ens child_thread) $(ens started_at)"
+check "(ens2) the clock runs from the later marker" "2026-03-02T10:21:00Z" "$(ens clock_from)"
+reason_has "(ens2) the reason names the attempt" "attempt 1"
+run_case ens2 --now 2026-03-02T11:50:00Z
+check "(ens2) 89 minutes after the marker: PENDING" "PENDING" "$(jr .status)"
+run_case ens2 --now 2026-03-02T11:52:00Z
+check "(ens2) 91 minutes after the marker: FAILED, state failed" "FAILED failed null" "$(jr .status) $(ens state) $(jr .pending_reason)"
+reason_has "(ens2) a timeout is the cause" "timeout: no digest 90 minutes after 2026-03-02T10:21:00Z"
+
+gen ens2r <<'PY'
+write(D, export(ens_green() + [marker(21), marker(22, child=CH2, attempt=2,
+                                                date="Mon, 02 Mar 2026 11:30:00 +0000")]), status())
+PY
+run_case ens2r --now 2026-03-02T12:59:00Z
+check "(ens2r) a re-run marker restarts the clock: PENDING at 89 min" "PENDING 2 2026-03-02T11:30:00Z" \
+    "$(jr .status) $(ens attempt) $(ens clock_from)"
+run_case ens2r --now 2026-03-02T13:01:00Z
+check "(ens2r) and FAILED at 91 min" "FAILED failed" "$(jr .status) $(ens state)"
+
+gen ens3 <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("N1", "N2"))]), status())
+PY
+run_case ens3 --now "$N0"
+check "(ens3) finished, nothing open: CONVERGED SIGNED-OFF" "CONVERGED SIGNED-OFF [] null" \
+    "$(jr '.status + " " + .verdict') $(j .reasons) $(jr .pending_reason)"
+check "(ens3) state, digest, count" "finished m022 0" "$(ens state) $(ens digest_message_id) $(ens digest_blocking)"
+check "(ens3) the digest entry" '{"message_id":"m022","digest_of":"d0d0d0d0","child_thread":"1111aaaa-0000-4000-8000-000000000001","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","attempt":1,"blocking":[],"questions":[],"incomplete":[],"malformed":null,"blocking_open":[],"questions_open":[],"owed":false}' \
+    "$(ensj 'digests[0]')"
+run_case ens3 --now 2026-03-02T23:00:00Z
+check "(ens3) a finished pass does not time out" "CONVERGED" "$(jr .status)"
+
+gen ens4 <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("B1",), incomplete="@sec-a, @sec-b")]), status())
+PY
+run_case ens4 --now "$N0"
+check "(ens4) incomplete seats: FAILED, state failed" "FAILED failed null" "$(jr .status) $(ens state) $(jr .verdict)"
+reason_has "(ens4) the cause names the seats" "ensemble pass did not finish on aaaaaaaa (attempt 1): incomplete seats: @sec-a, @sec-b"
+check "(ens4) an incomplete digest owes nothing" '["@sec-a","@sec-b"] false' "$(ensj 'digests[0].incomplete') $(ens 'digests[0].owed')"
+gen ens4e <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("N1",), incomplete="")]), status())
+PY
+run_case ens4e --now "$N0"
+check "(ens4e) an empty Digest-Incomplete line is complete" "CONVERGED finished" "$(jr .status) $(ens state)"
+
+gen ens5 <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("B1", "Q1"), n="2")]), status())
+PY
+run_case ens5 --now "$N0"
+check "(ens5) Digest-Blocking disagrees with the B count: FAILED" "FAILED failed" "$(jr .status) $(ens state)"
+reason_has "(ens5) the cause" "malformed digest: Digest-Blocking: 2 but 1 B item"
+check "(ens5) a malformed digest owes nothing" "false" "$(ens 'digests[0].owed')"
+gen ens5b <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("N1",), n="")]), status())
+PY
+run_case ens5b --now "$N0"
+check "(ens5b) no Digest-Blocking line: FAILED" "FAILED" "$(jr .status)"
+reason_has "(ens5b) the cause" "malformed digest: no Digest-Blocking line"
+gen ens5q <<'PY'
+d = ens_digest(22, items=("B1",), n="0")
+d["body"] = d["body"].replace("Digest-Blocking: 0", "> Digest-Blocking: 1\nDigest-Blocking: 0")
+write(D, export(ens_green() + [marker(21), d]), status())
+PY
+run_case ens5q --now "$N0"
+check "(ens5q) a quoted count is not read; the real one disagrees: FAILED" "FAILED" "$(jr .status)"
+
+gen ens6 <<'PY'
+write(D, export(ens_green() + [op(21, "Skip it.\nDigest-Waive: aaaaaaa -- the change is docs only")]), status())
+PY
+run_case ens6 --now "$N0"
+check "(ens6) waived with no pass: CONVERGED SIGNED-OFF" "CONVERGED SIGNED-OFF waived m021" \
+    "$(jr '.status + " " + .verdict') $(ens state) $(ens waived_by)"
+gen ens6b <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("B1",), incomplete="@x"),
+                                op(23, "Digest-Waive: AAAAAAAAAA -- known flake")]), status())
+PY
+run_case ens6b --now 2026-03-03T10:00:00Z
+check "(ens6b) a waiver wins over a failed pass, past the clock" "CONVERGED waived" "$(jr .status) $(ens state)"
+gen ens6c <<'PY'
+write(D, export(ens_green() + [op(21, "Digest-Waive: aaaaaa -- too short"),
+                                op(22, "Digest-Waive: bbbbbbbb -- wrong sha"),
+                                op(23, "Digest-Waive: aaaaaaa"),
+                                op(24, "> Digest-Waive: aaaaaaa -- quoted"),
+                                op(25, "Digest-Waive: aaaaaaa -- not the operator", frm="@core")]), status())
+PY
+run_case ens6c --now "$N0"
+check "(ens6c) a short, wrong, reasonless, quoted or non-operator waiver is no waiver" "PENDING missing null" \
+    "$(jr .status) $(ens state) $(ens waived_by)"
+
+gen ens7 <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("B1", "N1", "B3", "Q2"))]), status())
+PY
+run_case ens7 --now "$N0"
+check "(ens7) open items: not a new status, STALLED with no verdict" "STALLED null null" "$(jr .status) $(jr .verdict) $(jr .pending_reason)"
+reason_has "(ens7) the reason names the open ids" "ensemble digest m022: B1, B3 open; Q2 unanswered"
+check "(ens7) open sets" '["B1","B3"] ["Q2"] 2' "$(ensj blocking_open) $(ensj questions_open) $(ens digest_blocking)"
+check "(ens7) the digest is owed" "true" "$(ens 'digests[0].owed')"
+
+gen ens8 <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("B1", "B2")),
+                                op(23, "Digest-Overrule: m022 B1 -- not reachable"),
+                                op(24, "Digest-Overrule: d0d0d0d0 B2 -- covered by a test")]), status())
+PY
+run_case ens8 --now "$N0"
+check "(ens8) overruled by relayed id and by Digest-Of id: CONVERGED" "CONVERGED SIGNED-OFF" "$(jr '.status + " " + .verdict')"
+check "(ens8) overruled list" '[{"id":"B1","digest":"m022","message_id":"m023"},{"id":"B2","digest":"m022","message_id":"m024"}]' "$(ensj overruled)"
+check "(ens8) nothing open, nothing owed" '[] false' "$(ensj blocking_open) $(ens 'digests[0].owed')"
+gen ens8b <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("B1", "B2")),
+                                op(23, "Digest-Overrule: m022 B1 -- from a seat", frm="@core"),
+                                op(24, "> Digest-Overrule: m022 B2 -- quoted"),
+                                op(25, "Digest-Overrule: m099 B2 -- another digest"),
+                                op(26, "Digest-Overrule: m022 B7 -- no such item")]), status())
+PY
+run_case ens8b --now "$N0"
+check "(ens8b) a seat's, a quoted, a wrong-digest and a no-such-item overrule do nothing" '["B1","B2"] [] STALLED' \
+    "$(ensj blocking_open) $(ensj overruled) $(jr .status)"
+
+gen ens9 <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("Q1", "Q2")),
+                                msg(23, "@pr-author", "Q1: yes, the retry is bounded.", to=["@relay"])]), status())
+PY
+run_case ens9 --now "$N0"
+check "(ens9) Q1 answered by a reply, Q2 not" '["Q2"] true STALLED' "$(ensj questions_open) $(ens 'digests[0].owed') $(jr .status)"
+reason_has "(ens9) named" "ensemble digest m022: Q2 unanswered"
+gen ens9b <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("Q1",)),
+                                msg(23, "@pr-author", "Q1: yes.", to=["@relay"])]), status())
+PY
+run_case ens9b --now "$N0"
+check "(ens9b) every Q answered: CONVERGED" "CONVERGED SIGNED-OFF false" "$(jr '.status + " " + .verdict') $(ens 'digests[0].owed')"
+gen ens9c <<'PY'
+write(D, export(ens_green() + [msg(21, "@pr-author", "Q1: early.", to=["@relay"]),
+                                marker(22), ens_digest(23, items=("Q1",)),
+                                msg(24, "@pr-author", "> Q1: quoted only.", to=["@relay"]),
+                                msg(25, "@core", "Q1: not the author.", to=["@relay"])]), status())
+PY
+run_case ens9c --now "$N0"
+check "(ens9c) an earlier, a quoted, or a non-author Q1: line answers nothing" '["Q1"] true' \
+    "$(ensj questions_open) $(ens 'digests[0].owed')"
+
+gen ens10 <<'PY'
+e = ens_green() + [marker(21), ens_digest(22, items=("B1", "Q1"))]
+e.append(cover(23, A, 1, "Re-post.\n\nQ1: answered in the cover.\nFrozen-Head: " + A))
+write(D, export(e), status())
+PY
+run_case ens10 --now "$N0"
+check "(ens10) a later cover answers Q1 by its line and covers B1: owed false" '["Q1"] [] false' \
+    "$(ensj 'digests[0].questions') $(ensj 'digests[0].questions_open') $(ens 'digests[0].owed')"
+check "(ens10) but B1 is still open for the sign-off at the same sha" '["B1"] STALLED' "$(ensj blocking_open) $(jr .status)"
+reason_has "(ens10) named" "ensemble digest m022: B1 open"
+
+gen ens11 <<'PY'
+e = green(sha=B, ver=2)
+e[0]["headers"].append(["X-Lkml-Ensemble", "required"])
+write(D, export(e), status(sha=B, ver=2))
+PY
+run_case ens11 --now "$N0"
+check "(ens11) a RESPIN convergence is untouched" "CONVERGED RESPIN null" "$(jr '.status + " " + .verdict') $(jr .pending_reason)"
+check "(ens11) the pass is still reported, on the frozen head" "missing $(printf 'f%.0s' $(seq 40)) null" "$(ens state) $(ens sha) $(ens clock_from)"
+check "(ens11) the bundle is there" "true" "$(jr '.bundle != null')"
+
+gen ens12 <<'PY'
+e = [frozen_root()] + panel_positive(sha=F) + [sec(20, "CONVERGED", 1, "SIGNED-OFF", F, 1)]
+e[0]["headers"].append(["X-Lkml-Ensemble", "required"])
+e[0]["body"] += "\nBase: " + sha("9")
+up = upstream(30, H, mode="carry", to=["@operator"])
+up["body"] += "\nBase: " + sha("d")
+e += [up, marker(31, sha_=H)]
+write(D, export(e), status(sha=F, ver=1))
+PY
+run_case ens12 --now "$N0"
+check "(ens12) base from the push that set the frozen head" "$(printf '1%.0s' $(seq 40)) $(printf 'd%.0s' $(seq 40))" "$(ens sha) $(ens base)"
+check "(ens12) the marker for the pushed head counts" "running PENDING" "$(ens state) $(jr .status)"
+gen ens12r <<'PY'
+write(D, export(ens_green(base=None) + [marker(21), ens_digest(22)]), status())
+PY
+run_case ens12r --now "$N0"
+check "(ens12r) no Base line: base null" "null finished" "$(ens base) $(ens state)"
+check "(ens12r) and the sign-off is held" "STALLED" "$(jr .status)"
+reason_has "(ens12r) named" "ensemble pass base is unknown: the root has no Base: line"
+gen ens12m <<'PY'
+write(D, export(ens_green(base="nope")), status())
+PY
+run_case ens12m --now "$N0"
+check "(ens12m) a malformed Base: null" "null PENDING" "$(ens base) $(jr .status)"
+reason_has "(ens12m) named" "malformed Base"
+
+gen ens13 <<'PY'
+write(D, export(ens_green() + [marker(21, frm="@core"), marker(22, value=CH1 + " " + A + " 0"),
+                                marker(23, value="not-a-thread " + A + " 1")]), status())
+PY
+run_case ens13 --now "$N0"
+check "(ens13) a seat's marker and malformed ones count for nothing" "missing PENDING ensemble-pass-missing" \
+    "$(ens state) $(jr .status) $(jr .pending_reason)"
+reason_has "(ens13) the seat's marker is named" "from @core carries X-Lkml-Ensemble-Started"
+reason_has "(ens13) the malformed marker is named" "ensemble marker message seq 22"
+gen ens13b <<'PY'
+write(D, export(ens_green() + [marker(21, frm="@core"), marker(22), ens_digest(23)]), status())
+PY
+run_case ens13b --now "$N0"
+check "(ens13b) a stray marker does not hold a finished pass" "CONVERGED []" "$(jr .status) $(j .reasons)"
+
+gen ens14 <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22), ens_digest(23, items=("B1",), child=ADV)]), status())
+PY
+run_case ens14 --now "$N0"
+check "(ens14) an advisory sub-panel's digest is not an ensemble digest" "CONVERGED 1" "$(jr .status) $(jq '.ensemble.digests | length' <<<"$OUT")"
+gen ens14b <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, frm="@core"), ens_digest(23, frm="@operator")]), status())
+PY
+run_case ens14b --now "$N0"
+check "(ens14b) a seat's or the operator's digest is not relayed: still running" "running 0" "$(ens state) $(jq '.ensemble.digests | length' <<<"$OUT")"
+
+gen ens15 <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("B1",)),
+                                marker(23, child=CH2, attempt=2)]), status())
+PY
+run_case ens15 --now "$N0"
+check "(ens15) an older attempt's digest does not count" "running 2 null PENDING" "$(ens state) $(ens attempt) $(ens digest_message_id) $(jr .status)"
+check "(ens15) but is listed" "m022 1" "$(ens 'digests[0].message_id') $(ens 'digests[0].attempt')"
+gen ens15b <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, items=("B1",)),
+                                marker(23, child=CH2, attempt=2), ens_digest(24, child=CH2)]), status())
+PY
+run_case ens15b --now "$N0"
+check "(ens15b) the newest attempt's clean digest finishes the pass" "finished m024 CONVERGED" "$(ens state) $(ens digest_message_id) $(jr .status)"
+gen ens15s <<'PY'
+write(D, export(ens_green() + [marker(21), ens_digest(22, sha_=B)]), status())
+PY
+run_case ens15s --now "$N0"
+check "(ens15s) a digest on another sha does not count" "running" "$(ens state)"
+
+gen ens16 <<'PY'
+write(D, export(ens_green(value="yes") + [marker(21), ens_digest(22)]), status())
+PY
+run_case ens16 --now "$N0"
+check "(ens16) a malformed opt-in still requires the pass, and is a reason" "finished STALLED" "$(ens state) $(jr .status)"
+reason_has "(ens16) named" "is not 'required'"
+gen ens17 <<'PY'
+r = sub_root(extra=[["X-Lkml-Ensemble", "required"]])
+write(D, export([r] + sub_seats() + [digest()]), status())
+PY
+run_case ens17 --now "$N0"
+check "(ens17) on a sub-panel root the header is a reason and nothing else" "null STALLED" "$(j .ensemble) $(jr .status)"
+reason_has "(ens17) named" "on a sub-panel is ignored"
+
+gen ens18 <<'PY'
+e = ens_green()
+e[-1] = sec(20, "IN-PROGRESS", 1, None, A, 1)
+write(D, export(e + [marker(21)]), status())
+PY
+run_case ens18 --now "$N0"
+check "(ens18) reported whatever the status" "STALLED running null" "$(jr .status) $(ens state) $(jr .pending_reason)"
+check "(ens18) the clock is the marker's alone" "2026-03-02T10:21:00Z" "$(ens clock_from)"
+gen ens19 <<'PY'
+write(D, export(ens_green() + [marker(21)]), status(runs=[run("r-1", "live", "@core")]))
+PY
+run_case ens19 --now "$N0"
+check "(ens19) a thread that would not converge is not PENDING" "IN-PROGRESS null running" "$(jr .status) $(jr .pending_reason) $(ens state)"
+gen ens20 <<'PY'
+write(D, export(ens_green()), status(upstream_state={"state": "closed", "message_id": "x", "at": "2026-03-02T11:00:00Z"}))
+PY
+run_case ens20 --now "$N0"
+check "(ens20) a closed thread is CLOSED, not PENDING" "CLOSED null" "$(jr .status) $(jr .pending_reason)"
+
 printf '\n== Fix-Size: the size of the fix a blocking verdict asks for ==\n'
 # fs_case <name> <tests-body>: @tests' verdict on v1 is that body; the rest
 # of the panel approves.
@@ -4168,7 +4546,7 @@ check "(cv6) with a blocking seat too: nothing but covers differs from the twin"
     "$(jq -c 'del(.covers)' <<<"$OUT")" "$(jq -c 'del(.covers)' <<<"$o6")"
 
 printf '\n== invariants over every case above ==\n'
-inv_bad=""; inv_n=0; sub_bad=""; sub_n=0; adv_bad=""; adv_n=0; inv_conv=0; diff_bad=""; diff_n=0
+inv_pf=false; inv_bad=""; inv_n=0; sub_bad=""; sub_n=0; adv_bad=""; adv_n=0; inv_conv=0; diff_bad=""; diff_n=0
 # Opt-in differential check: LKML_PANEL_STATE_BASELINE names the script as
 # it was before the keys stripped below (e.g. `git show <base>:scripts/...`).
 # For every case whose export carries no Advisory: line the new output, minus
@@ -4178,22 +4556,36 @@ inv_bad=""; inv_n=0; sub_bad=""; sub_n=0; adv_bad=""; adv_n=0; inv_conv=0; diff_
 # nothing.
 baseline="${LKML_PANEL_STATE_BASELINE:-}"
 diff_now=2026-03-02T12:02:00Z
-strip_new='del(.advisory_notes, .parent_thread, .digest_blocking, .author_wake, .covers) | .roster |= del(.advisory) | .seats |= map(del(.advisory, .fix_size))'
+strip_new='del(.advisory_notes, .parent_thread, .digest_blocking, .author_wake, .covers, .pending_reason, .ensemble) | .roster |= del(.advisory) | .seats |= map(del(.advisory, .fix_size))'
 for c in "${cases_run[@]}"; do
     d="$work/case-$c"
     o="$("$ps" --export-file "$d/export.json" --status-file "$d/status.json" 2>/dev/null)" || { inv_bad+=" $c(exit)"; continue; }
     inv_n=$(( inv_n + 1 ))
-    if [[ -n "$baseline" ]] && ! grep -q 'Advisory:\|X-Lkml-Parent-Thread' "$d/export.json"; then
+    if [[ -n "$baseline" ]] && ! grep -q 'Advisory:\|X-Lkml-Parent-Thread\|X-Lkml-Ensemble' "$d/export.json"; then
         on="$("$ps" --export-file "$d/export.json" --status-file "$d/status.json" --now "$diff_now" 2>/dev/null)"
         ob="$(python3 "$baseline" --export-file "$d/export.json" --status-file "$d/status.json" --now "$diff_now" 2>/dev/null)"
         diff_n=$(( diff_n + 1 ))
         [[ "$(jq -c "$strip_new" <<<"$on")" == "$(jq -c "$strip_new" <<<"$ob")" ]] || diff_bad+=" $c"
     fi
     sub=false; grep -q 'X-Lkml-Parent-Thread' "$d/export.json" && sub=true
-    if ! jq -e --argjson sub "$sub" '
-        (["schema","thread","subject","status","verdict","target","roster","tier","panel","push","frozen_head","ci","question_timeout_hours","questions","now","seats","secretary","postmaster","bundle","upstream_state","reasons","advisory_notes","author_wake","covers"]
+    ens=false; grep -q '"X-Lkml-Ensemble"' "$d/export.json" && ens=true
+    if ! jq -e --argjson sub "$sub" --argjson ens "$ens" '
+        (["schema","thread","subject","status","verdict","target","roster","tier","panel","push","frozen_head","ci","question_timeout_hours","questions","now","seats","secretary","postmaster","bundle","upstream_state","reasons","advisory_notes","author_wake","covers","pending_reason","ensemble"]
          - keys | length) == 0
-        and (.status | IN("CONVERGED","IN-PROGRESS","STALLED","NEEDS-OPERATOR","AWAITING-OPERATOR","CLOSED"))
+        and (.status | IN("CONVERGED","IN-PROGRESS","STALLED","NEEDS-OPERATOR","AWAITING-OPERATOR","CLOSED","PENDING","FAILED"))
+        and ((.pending_reason != null) == (.status == "PENDING"))
+        and (.pending_reason | IN(null, "ensemble-pass-missing", "ensemble-pass-running"))
+        and (((.status | IN("PENDING","FAILED")) | not) or ($ens and .verdict == null and (.reasons | length > 0)))
+        and ($ens or .ensemble == null)
+        and (.ensemble == null or (.ensemble | has("sha") and has("base") and has("state") and has("attempt") and has("child_thread")
+             and has("started_at") and has("clock_from") and has("digest_message_id") and has("digest_blocking")
+             and has("blocking_open") and has("questions_open") and has("overruled") and has("waived_by") and has("digests")
+             and (.state | IN("missing","running","failed","finished","waived"))
+             and all(.digests[]; has("message_id") and has("digest_of") and has("child_thread") and has("sha") and has("attempt")
+                 and has("blocking") and has("questions") and has("incomplete") and has("malformed") and has("blocking_open")
+                 and has("questions_open") and (.owed | type == "boolean"))))
+        and (.status != "CONVERGED" or .verdict != "SIGNED-OFF" or .ensemble == null
+             or .ensemble.state == "waived" or (.ensemble.state == "finished" and .ensemble.blocking_open == [] and .ensemble.questions_open == []))
         and ((.status == "CLOSED") == (.status != "CONVERGED" and .upstream_state.state == "closed"))
         and ((.status == "AWAITING-OPERATOR") == (.upstream_state.state != "closed" and .postmaster.flagged != true and any(.questions[]; .open)))
         and ((.status == "CONVERGED") == (.reasons | length == 0))
@@ -4253,9 +4645,11 @@ for c in "${cases_run[@]}"; do
             <<<"$o" >/dev/null || adv_bad+=" $c"
     fi
     [[ "$(jq -r .status <<<"$o")" == CONVERGED ]] && inv_conv=$(( inv_conv + 1 ))
+    [[ "$(jq -r .status <<<"$o")" == FAILED ]] && inv_pf=true
 done
 check "every case obeys the output invariants (keys present; reasons empty iff CONVERGED; CONVERGED implies every gating seat positive or overruled, secretary on target, quiescent)" "" "$inv_bad"
 check "no parent header: parent_thread and digest_blocking null in all $sub_n such cases" "" "$sub_bad"
+check "invariants include PENDING and FAILED cases" "true" "$inv_pf"
 check "no Advisory line: no advisory seat and no advisory note in any of $adv_n cases" "" "$adv_bad"
 if [[ "$inv_n" -ge 60 ]]; then ok "the invariants ran over $inv_n cases"; else no "the invariants ran over too few cases" "$inv_n"; fi
 if [[ "$inv_conv" -ge 5 ]]; then ok "and $inv_conv of them were CONVERGED (the check is not vacuous)"

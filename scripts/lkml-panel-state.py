@@ -526,6 +526,58 @@ and "parent_thread" is null. On a child thread, and only there:
 On every other thread "parent_thread" and "digest_blocking" are null and
 nothing above changes.
 
+Ensemble pass -- a main thread whose root carries `X-Lkml-Ensemble:
+required` signs off only past an ensemble pass: a sub-panel run on the
+frozen head whose relayed digest can block. Any other value is a reason
+and the pass is still required (fail closed); on a sub-panel root the
+header is a reason and nothing else. Without the header "ensemble" and
+"pending_reason" are null and nothing here applies.
+
+  * ensemble.sha is the top-level frozen head's sha; ensemble.base the
+    full sha on the `Base:` line of the message that set it (the root for
+    source "root", else the newest push whose X-Upstream-Head names it).
+    Missing or malformed: null, and a reason whenever the pass gates.
+  * A marker is `X-Lkml-Ensemble-Started: <child thread> <sha> <attempt>`
+    (thread id, full sha, integer >= 1) on a message from exactly
+    @ensemble-opener. One from any other sender, or malformed, is ignored;
+    it is named among the reasons only while the pass is missing (when it
+    may be why), so a seat's stray header never holds a thread.
+  * An ensemble digest is a relayed digest (X-Lkml-Sub-Panel, from neither
+    a roster seat nor @operator) whose X-Lkml-Sub-Panel is a marker's
+    child. Its body, quoted lines aside: `### B<n>. ...` blocking items,
+    `### Q<n>. ...` questions (N items ignored), `Digest-Blocking: <N>`
+    equal to the number of distinct B ids (else malformed), and optionally
+    `Digest-Incomplete: <seats>` (non-empty: the pass is incomplete).
+    Other relayed digests keep the Sub-panel rules above.
+  * @operator's lines, alone and unquoted: `Digest-Overrule: <digest id>
+    B<n> -- <reason>` (the relayed id or its X-Lkml-Digest-Of) closes that
+    B on that digest; `Digest-Waive: <sha prefix, 7+ hex> -- <reason>`
+    waives the pass on the sha, started or not.
+  * A Q is answered by a later message from the roster's Author with an
+    unquoted line starting `Q<n>:`. A digest is "owed" while it has a B
+    not overruled and no later author cover (X-Version), or a Q not
+    answered; an incomplete or malformed digest owes nothing.
+
+The counted digest is the newest one on ensemble.sha from the child of the
+newest attempt's marker for that sha; older attempts' digests are listed,
+never counted. ensemble.state is waived (a waiver; wins), missing (no
+marker), failed (the counted digest is incomplete or malformed, or no
+digest -- or no marker -- arrived before the clock ran out), running (a
+marker, no digest yet) or finished. The clock is ENSEMBLE_CLOCK_MINUTES
+(90) from the later of the newest marker and the secretary's on-target
+CONVERGED SIGNED-OFF message, the latter no earlier than the message that
+set the frozen head (a carry keeps an older trailer); with neither there
+is no clock. The opener reads ensemble.sha, base and
+state whatever the status.
+
+It changes the status only when everything else would give CONVERGED with
+SIGNED-OFF (a RESPIN converges as before): missing -> PENDING with
+pending_reason "ensemble-pass-missing"; running -> PENDING, "ensemble-pass-running"; failed ->
+FAILED; finished with a B open (not overruled: a cover does not close it
+for the sign-off) or a Q unanswered -> a reason naming them, so IN-PROGRESS
+or STALLED; finished with nothing open, or waived -> CONVERGED SIGNED-OFF.
+PENDING and FAILED carry no verdict and at least one reason.
+
 Postmaster facts -- from `postmaster status`. quiescent means unrouted
 == 0, no live run, no pending retry and no held seat. A run is live
 unless its state is "harvested" (the postmaster writes only "live" and
@@ -557,6 +609,10 @@ Status -- precedence top to bottom, first match wins:
     AWAITING-OPERATOR
                     at least one operator question is open (see
                     "Operator questions and the timeout")
+    PENDING         would be CONVERGED SIGNED-OFF, but the ensemble pass
+                    has not started or not finished (see "Ensemble pass")
+    FAILED          would be CONVERGED SIGNED-OFF, but the ensemble pass
+                    failed or its clock ran out
     CONVERGED      usable roster; a current target; every gating panel
                     seat (at least one) positive or overruled; the secretary's message on
                     target, well-formed and saying CONVERGED; quiescent; the
@@ -585,6 +641,8 @@ Output (null, never an omitted key, for what is unknown):
                                         # else null; see "Sub-panel"
      "subject",
      "status", "verdict",          # verdict only when CONVERGED
+     "pending_reason",                  # with PENDING only: ensemble-pass-
+                                        # missing|ensemble-pass-running
      "target": {"branch","sha","version","set_by","set_at","source"},
                                         # source: postmaster, mail or carry
      "roster": {"author","panel","secretary","version_limit","frozen_head",
@@ -627,6 +685,19 @@ Output (null, never an omitted key, for what is unknown):
                    "on_target","malformed","carried"},
      "digest_blocking": N|null,         # a sub-panel digest's count of
                                         # blocking findings; see "Sub-panel"
+     "ensemble": {"sha","base","state","attempt","child_thread",
+                  "started_at","clock_from","digest_message_id",
+                  "digest_blocking","blocking_open","questions_open",
+                  "overruled","waived_by","digests"}|null,
+                                        # null without the root opt-in;
+                                        # overruled: [{"id","digest",
+                                        # "message_id"}]; digests: [{
+                                        # "message_id","digest_of",
+                                        # "child_thread","sha","attempt",
+                                        # "blocking","questions",
+                                        # "incomplete","malformed",
+                                        # "blocking_open","questions_open",
+                                        # "owed"}]; see "Ensemble pass"
      "postmaster": {"quiescent","flagged","flag_reason","live_runs",
                     "pending_retries","held","unrouted","budget",
                     "budget_source","spawns_total","grant_mode"},
@@ -654,7 +725,7 @@ import json
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 SCHEMA = "lkml-panel-state/1"
@@ -722,6 +793,23 @@ DIGEST_BLOCKING_RE = re.compile(r"Digest-Blocking:[ \t]*([0-9]{1,18})")
 # On a sub-panel a seat that blocks or asks has answered: its finding is
 # for the digest, and nothing on the child thread waits for it to settle.
 ANSWERED_STATES = SETTLED_STATES | frozenset(("blocking", "question"))
+# The ensemble pass (docs/cluster-panel.md, "Sub-panel"; module
+# docstring, "Ensemble pass").
+ENSEMBLE_HEADER = "X-Lkml-Ensemble"
+ENSEMBLE_STARTED_HEADER = "X-Lkml-Ensemble-Started"
+ENSEMBLE_OPENER = "@ensemble-opener"
+SUB_PANEL_HEADER = "X-Lkml-Sub-Panel"
+DIGEST_OF_HEADER = "X-Lkml-Digest-Of"
+# How long a started (or owed) pass may take before it has failed.
+ENSEMBLE_CLOCK_MINUTES = 90
+DIGEST_ITEM_RE = re.compile(r"###[ \t]+([BQN])([0-9]{1,9})\.(?:[ \t].*)?")
+DIGEST_INCOMPLETE_PREFIX = "Digest-Incomplete:"
+DIGEST_OVERRULE_RE = re.compile(
+    r"Digest-Overrule:[ \t]+(\S+)[ \t]+B([0-9]{1,9})[ \t]+--[ \t]*(\S.*)")
+DIGEST_WAIVE_RE = re.compile(
+    r"Digest-Waive:[ \t]+([0-9a-fA-F]{7,64})[ \t]+--[ \t]*(\S.*)")
+DIGEST_ANSWER_RE = re.compile(r"Q([0-9]{1,9}):")
+BASE_LINE_RE = re.compile(r"^Base:(.*)$")
 
 USAGE = """\
 Usage: lkml-panel-state.py <thread-id> [--remote] [--now <ISO-8601>]
@@ -2280,6 +2368,306 @@ def author_wake_of(msgs, roster, pushes, posted, gating, floor, floor_doubt,
     }
 
 
+def parse_ensemble_opt_in(root, child):
+    """The root's X-Lkml-Ensemble -> (required, reasons). Any value but
+    exactly `required` is a reason and still requires the pass (fail
+    closed). On a sub-panel root the header is a reason and nothing else."""
+    if root is None or not root["ok"]:
+        return False, []
+    vals = set(header_values(root, ENSEMBLE_HEADER))
+    if not vals:
+        return False, []
+    shown = " / ".join(repr(clip(v)) for v in sorted(vals))
+    if child:
+        return False, [f"root {ENSEMBLE_HEADER} {shown} on a sub-panel is "
+                       f"ignored: an ensemble pass gates a main thread"]
+    if vals == {"required"}:
+        return True, []
+    return True, [f"root {ENSEMBLE_HEADER} {shown} is not 'required'; the "
+                  f"ensemble pass is required anyway"]
+
+
+def plain_lines(body):
+    """A body's non-empty, unquoted lines, surrounding whitespace stripped."""
+    return [ln.strip(SPACE) for ln in body.split("\n")
+            if ln.strip(SPACE) != "" and not QUOTED_RE.match(ln)]
+
+
+def parse_ensemble_markers(msgs):
+    """-> (markers, ignored). A marker is X-Lkml-Ensemble-Started:
+    <child thread> <sha> <attempt> on a message from exactly
+    @ensemble-opener; `ignored` says why each other one did not count."""
+    markers, ignored = [], []
+    for m in msgs[1:]:
+        if not m["ok"]:
+            continue
+        vals = set(header_values(m, ENSEMBLE_STARTED_HEADER))
+        if not vals:
+            continue
+        where = f"message seq {m['seq']} ({m['id']})"
+        if m["from"] != ENSEMBLE_OPENER:
+            ignored.append(f"{where} from {clip(m['from'] or 'an unknown sender')} "
+                           f"carries {ENSEMBLE_STARTED_HEADER}; only "
+                           f"{ENSEMBLE_OPENER}'s counts; ignored")
+            continue
+        parts = next(iter(vals)).split() if len(vals) == 1 else []
+        attempt = parse_uint(parts[2]) if len(parts) == 3 else None
+        if (len(parts) != 3 or not THREAD_ID_RE.fullmatch(parts[0])
+                or not FROZEN_HEAD_RE.match(parts[1])
+                or attempt is None or attempt < 1):
+            shown = " / ".join(repr(clip(v)) for v in sorted(vals))
+            ignored.append(f"ensemble marker {where}: {shown} is not "
+                           f"'<child thread> <full sha> <attempt>'; ignored")
+            continue
+        markers.append({"seq": m["seq"], "message_id": m["id"],
+                        "child": parts[0], "sha": parts[1].lower(),
+                        "attempt": attempt, "date": parse_when(m["date"])})
+    return markers, ignored
+
+
+def item_key(kind, n):
+    return f"{kind}{int(n)}"
+
+
+def item_order(ids):
+    return sorted(ids, key=lambda i: int(i[1:]))
+
+
+def parse_ensemble_body(body):
+    """A digest body -> (B ids, Q ids, Digest-Blocking N|None, incomplete
+    seats, malformed-reason|None)."""
+    blocking, questions, counts, incomplete = set(), set(), [], []
+    for ln in plain_lines(body):
+        mt = DIGEST_ITEM_RE.fullmatch(ln)
+        if mt and mt.group(1) == "B":
+            blocking.add(item_key("B", mt.group(2)))
+        elif mt and mt.group(1) == "Q":
+            questions.add(item_key("Q", mt.group(2)))
+        if ln.startswith(DIGEST_BLOCKING_PREFIX):
+            counts.append(ln)
+        if ln.startswith(DIGEST_INCOMPLETE_PREFIX):
+            for tok in re.split(r"[," + SPACE + "]+",
+                                ln[len(DIGEST_INCOMPLETE_PREFIX):]):
+                if tok and tok not in incomplete:
+                    incomplete.append(tok)
+    n, bad = None, None
+    parsed = {DIGEST_BLOCKING_RE.fullmatch(c) for c in counts}
+    values = {int(p.group(1)) for p in parsed if p}
+    if not counts:
+        bad = "no Digest-Blocking line"
+    elif None in parsed or len(values) != 1:
+        bad = "Digest-Blocking is not one number"
+    else:
+        n = next(iter(values))
+        if n != len(blocking):
+            bad = (f"Digest-Blocking: {n} but {plural(len(blocking), 'B item')}")
+    return item_order(blocking), item_order(questions), n, incomplete, bad
+
+
+def ensemble_base(msgs, frozen_head):
+    """-> (base sha|None, why-null|None, the message that set the frozen
+    head|None): the Base: line of that message (the root, or the newest
+    push naming it)."""
+    if frozen_head is None:
+        return None, "no frozen head is known", None
+    if frozen_head["source"] == "root":
+        src = msgs[0] if msgs and msgs[0]["ok"] else None
+        what = "the root"
+    else:
+        src = None
+        for m in msgs:
+            head = upstream_head(m) if m["ok"] else None
+            if head is not None and head[1] == frozen_head["sha"]:
+                src = m
+        what = (f"the push (seq {src['seq']})" if src else
+                f"no push names {frozen_head['sha'][:8]}")
+    if src is None:
+        return None, what, None
+    raw = keyed_line(src["body"], BASE_LINE_RE)
+    if raw is None:
+        return None, f"{what} has no Base: line", src
+    if not FROZEN_HEAD_RE.match(raw):
+        return None, f"{what} has a malformed Base: {clip(raw)!r}", src
+    return raw.lower(), None, src
+
+
+def ensemble_of(msgs, roster, panel, frozen_head, secretary, now):
+    """The ensemble pass for the frozen head -> (ensemble object, gate),
+    `gate` holding what the status step needs and nothing reported. See
+    the module docstring, "Ensemble pass"."""
+    sha = frozen_head["sha"] if frozen_head else None
+    base, base_why, head_msg = ensemble_base(msgs, frozen_head)
+    markers, ignored = parse_ensemble_markers(msgs)
+    by_child = {}
+    for mk in markers:
+        by_child[mk["child"]] = mk
+    author = roster["author"]
+    seats = set(panel) | {s for s in (author, roster["secretary"]) if s}
+
+    overrules, waivers = [], []
+    for m in msgs:
+        if not (m["ok"] and m["from"] == OPERATOR):
+            continue
+        for ln in plain_lines(m["body"]):
+            mt = DIGEST_OVERRULE_RE.fullmatch(ln)
+            if mt:
+                overrules.append((mt.group(1), item_key("B", mt.group(2)),
+                                  m["id"]))
+            mt = DIGEST_WAIVE_RE.fullmatch(ln)
+            if mt and sha is not None and sha.startswith(mt.group(1).lower()):
+                waivers.append(m["id"])
+
+    digests, overruled = [], []
+    for m in msgs[1:]:
+        if not m["ok"] or m["from"] in seats or m["from"] == OPERATOR:
+            continue
+        subs = set(header_values(m, SUB_PANEL_HEADER))
+        if len(subs) != 1 or next(iter(subs)) not in by_child:
+            continue
+        child_id = next(iter(subs))
+        of = set(header_values(m, DIGEST_OF_HEADER))
+        digest_of = next(iter(of)) if len(of) == 1 else None
+        blocking, questions, n, incomplete, bad = parse_ensemble_body(m["body"])
+        ruled = {}
+        for target_id, bid, mid in overrules:
+            if (target_id in (m["id"], digest_of) and bid in blocking
+                    and bid not in ruled):
+                ruled[bid] = mid
+        overruled += [{"id": b, "digest": m["id"], "message_id": ruled[b]}
+                      for b in item_order(ruled)]
+        later = [x for x in msgs if x["ok"] and x["seq"] > m["seq"]
+                 and author is not None and x["from"] == author]
+        answered = {item_key("Q", mt.group(1)) for x in later
+                    for ln in plain_lines(x["body"])
+                    if (mt := DIGEST_ANSWER_RE.match(ln))}
+        covered = any(header_values(x, "X-Version") for x in later)
+        b_open = [b for b in blocking if b not in ruled]
+        q_open = [q for q in questions if q not in answered]
+        digests.append({
+            "message_id": m["id"], "digest_of": digest_of,
+            "child_thread": child_id, "sha": m["sha"],
+            "attempt": by_child[child_id]["attempt"],
+            "blocking": blocking, "questions": questions,
+            "incomplete": incomplete, "malformed": bad,
+            "blocking_open": b_open, "questions_open": q_open,
+            "owed": (not incomplete and bad is None
+                     and (bool(b_open and not covered) or bool(q_open))),
+            "_n": n})
+
+    on_sha = sorted((mk for mk in markers if sha is not None and mk["sha"] == sha),
+                    key=lambda mk: (mk["attempt"], mk["seq"]))
+    marker = on_sha[-1] if on_sha else None
+    counted = None
+    if marker is not None:
+        mine = [d for d in digests
+                if d["child_thread"] == marker["child"] and d["sha"] == sha]
+        counted = mine[-1] if mine else None
+
+    # The clock: the later of the secretary's on-target CONVERGED
+    # SIGNED-OFF message and the newest marker for the sha.
+    sec_at = None
+    if (secretary is not None and secretary["on_target"]
+            and secretary["status"] == "CONVERGED"
+            and secretary["verdict"] == "SIGNED-OFF"):
+        sm = next((m for m in msgs if m["ok"] and m["id"] == secretary["message_id"]),
+                  None)
+        sec_at = parse_when(sm["date"]) if sm else None
+    # A carry version keeps an older version's trailer: the convergence on
+    # this head is no older than the push that set it.
+    head_at = parse_when(head_msg["date"]) if head_msg else None
+    if sec_at is not None and head_at is not None:
+        sec_at = max(sec_at, head_at)
+    starts = [t for t in (sec_at, marker["date"] if marker else None) if t]
+    clock_from = max(starts) if starts else None
+    run_out = (clock_from is not None
+               and now >= clock_from + timedelta(minutes=ENSEMBLE_CLOCK_MINUTES))
+
+    cause = None
+    if waivers:
+        state = "waived"
+    elif marker is None and run_out:
+        state, cause = "failed", (f"never started: no "
+                                  f"{ENSEMBLE_STARTED_HEADER} from "
+                                  f"{ENSEMBLE_OPENER} "
+                                  f"{ENSEMBLE_CLOCK_MINUTES} minutes after "
+                                  f"{stamp(clock_from)}")
+    elif marker is None:
+        state = "missing"
+    elif counted is not None:
+        if counted["incomplete"]:
+            state, cause = "failed", ("incomplete seats: "
+                                      + ", ".join(counted["incomplete"]))
+        elif counted["malformed"]:
+            state, cause = "failed", "malformed digest: " + counted["malformed"]
+        else:
+            state = "finished"
+    elif run_out:
+        state, cause = "failed", (f"timeout: no digest "
+                                  f"{ENSEMBLE_CLOCK_MINUTES} minutes after "
+                                  f"{stamp(clock_from)}")
+    else:
+        state = "running"
+
+    ens = {
+        "sha": sha, "base": base, "state": state,
+        "attempt": marker["attempt"] if marker else None,
+        "child_thread": marker["child"] if marker else None,
+        "started_at": stamp(marker["date"]) if marker and marker["date"] else None,
+        "clock_from": stamp(clock_from) if clock_from else None,
+        "digest_message_id": counted["message_id"] if counted else None,
+        "digest_blocking": counted["_n"] if counted else None,
+        "blocking_open": list(counted["blocking_open"]) if counted else [],
+        "questions_open": list(counted["questions_open"]) if counted else [],
+        "overruled": overruled,
+        "waived_by": waivers[0] if waivers else None,
+        "digests": [{k: v for k, v in d.items() if k != "_n"} for d in digests],
+    }
+    gate = {"cause": cause, "run_out": run_out, "base_why": base_why,
+            "ignored": ignored}
+    return ens, gate
+
+
+def ensemble_gate(ens, gate):
+    """A would-be CONVERGED/SIGNED-OFF on an opted-in thread -> (status
+    word|None, pending_reason|None, reasons). None keeps CONVERGED when
+    reasons is empty; reasons alone make it IN-PROGRESS or STALLED."""
+    sha8 = ens["sha"][:8] if ens["sha"] else "none"
+    state = ens["state"]
+    if state == "waived":
+        return None, None, []
+    base = ([f"ensemble pass base is unknown: {gate['base_why']}"]
+            if ens["base"] is None else [])
+    clock = (f" (clock from {ens['clock_from']}, "
+             f"{ENSEMBLE_CLOCK_MINUTES} minutes)" if ens["clock_from"] else "")
+    if state == "missing":
+        why = (f"no {ENSEMBLE_STARTED_HEADER} from {ENSEMBLE_OPENER} for "
+               f"{sha8}" if ens["sha"] else
+               "no frozen head is known, so no pass can start")
+        return "PENDING", "ensemble-pass-missing", [
+            f"awaiting the ensemble pass on {sha8}: {why}{clock}"
+        ] + base + gate["ignored"]
+    if state == "running":
+        return "PENDING", "ensemble-pass-running", [
+            f"awaiting the ensemble pass on {sha8}: attempt {ens['attempt']} "
+            f"(child {ens['child_thread']}) has relayed no digest yet{clock}"
+        ] + base
+    if state == "failed" and ens["attempt"] is None:
+        return "FAILED", None, [
+            f"ensemble pass did not finish on {sha8}: {gate['cause']}{clock}"
+        ] + base + gate["ignored"]
+    if state == "failed":
+        return "FAILED", None, [
+            f"ensemble pass did not finish on {sha8} (attempt "
+            f"{ens['attempt']}): {gate['cause']}"] + base
+    parts = []
+    if ens["blocking_open"]:
+        parts.append(", ".join(ens["blocking_open"]) + " open")
+    if ens["questions_open"]:
+        parts.append(", ".join(ens["questions_open"]) + " unanswered")
+    return None, None, ([f"ensemble digest {ens['digest_message_id']}: "
+                         + "; ".join(parts)] if parts else []) + base
+
+
 def build_state(export, status, now):
     if not isinstance(export, dict) or not isinstance(export.get("thread"), str) \
             or not isinstance(export.get("messages"), list):
@@ -2315,6 +2703,8 @@ def build_state(export, status, now):
     # What a gating seat must hold for the panel to be done: on a main
     # thread a settled verdict, on a sub-panel any verdict at all.
     done_states = ANSWERED_STATES if child else SETTLED_STATES
+    ens_required, ens_reasons = parse_ensemble_opt_in(root, child)
+    reasons += ens_reasons
     tier, tier_reasons = parse_tier(root)
     reasons += tier_reasons
     pushes, panel, tier, push_reasons = parse_pushes(msgs, roster["panel"], tier)
@@ -2428,6 +2818,10 @@ def build_state(export, status, now):
 
     pm, pm_reasons = postmaster_facts(status)
     reasons += pm_reasons
+    ensemble = ens_gate = None
+    if ens_required:
+        ensemble, ens_gate = ensemble_of(msgs, roster, panel, frozen_head,
+                                         secretary, now)
 
     push = None
     if pushes:
@@ -2473,6 +2867,17 @@ def build_state(export, status, now):
         status_word = "STALLED"
     else:
         status_word = "IN-PROGRESS"
+    # An opted-in thread signs off only past its ensemble pass. A RESPIN
+    # converges as before: its bundle step must not stall.
+    pending_reason = None
+    if (status_word == "CONVERGED" and ensemble is not None
+            and secretary["verdict"] == "SIGNED-OFF"):
+        held, pending_reason, held_reasons = ensemble_gate(ensemble, ens_gate)
+        reasons += list(dict.fromkeys(held_reasons))
+        if held is not None:
+            status_word = held
+        elif reasons:
+            status_word = "STALLED" if pm["quiescent"] else "IN-PROGRESS"
     # After the CONVERGED test, so the closing reason cannot block it.
     if (status_word != "CONVERGED" and upstream is not None
             and (upstream["state"] or "").lower() == "closed"):
@@ -2486,6 +2891,8 @@ def build_state(export, status, now):
     # A sub-panel's outcome is digest_blocking: its trailer's SIGNED-OFF
     # closes the thread and must never read as a sign-off of the change.
     verdict = secretary["verdict"] if status_word == "CONVERGED" and not child else None
+    if status_word != "PENDING":
+        pending_reason = None
     bundle = None
     if verdict == "RESPIN" and frozen_head:
         bundle = {"base": frozen_head["sha"], "tip": target["sha"],
@@ -2498,6 +2905,7 @@ def build_state(export, status, now):
         "subject": opt_str(root["subject"]) if root and root["ok"] else None,
         "status": status_word,
         "verdict": verdict,
+        "pending_reason": pending_reason,
         "target": target,
         "roster": roster,
         "tier": tier,
@@ -2511,6 +2919,7 @@ def build_state(export, status, now):
         "seats": seats,
         "secretary": secretary,
         "digest_blocking": digest_blocking,
+        "ensemble": ensemble,
         "postmaster": pm,
         "bundle": bundle,
         "upstream_state": upstream,
