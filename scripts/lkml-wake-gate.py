@@ -71,7 +71,8 @@ The seat states come from the SIBLING lkml-panel-state.py, run as a
 subprocess (argv list, no shell, 20 s timeout). It is the single
 authority on what a seat's verdict is; nothing of its logic is copied
 here. This script reads the export only to find the trigger message,
-and the status only for the runs[] and retries[] of rules g and m.
+and the status only for the runs[] and retries[] of rules g and m, and
+the held[] and seat_notes[] of rule g.
 "Settled" is panel-state's own word: a seat whose state is positive or
 overruled on the current target (carried included).
 
@@ -209,13 +210,23 @@ The author seat, after b:
        nobody; with a sub-panel digest unanswered, this is the wake on
        which the author takes or declines it)
     g  some seat is blocking or question, and every seat still waiting
-       ran on the current target and went silent  -> exit 0
-       (the postmaster status's runs[]: the seat's newest harvested run
-       with review_target_sha = the target sha posted replies == 0, it
-       has no live run there, and no retries[] entry of state pending.
-       Waiting on it would strand the author: nothing else will reply.
-       A waiting seat with no run at the target sha keeps the author
-       waiting)
+       ran on the current target and went silent, or its wake failed for
+       good                                       -> exit 0
+       (silent, from the postmaster status's runs[]: the seat's newest
+       harvested run with review_target_sha = the target sha posted
+       replies == 0, it has no live run there, and no retries[] entry of
+       state pending. Failed for good, what fork-sandbox's handoff lists
+       under "Seats whose wake failed for good", from runs[], retries[],
+       held[] and seat_notes[]: a retries[] entry of state exhausted and
+       reason failed, or a seat_notes[] entry of reason retry-exhausted;
+       no live run, no pending retry, no held wake; and its newest run, if
+       any, did not end clean (outcome "clean" means it has run since, and
+       the spent record is history). Such a seat replies to nothing until
+       a new message wakes it, whatever target it failed on. Waiting on
+       either would strand the author: nothing else will reply, and the
+       author's next version is what wakes a failed seat again. A waiting
+       seat with no run at the target sha and no spent retry keeps the
+       author waiting)
     h  otherwise                                  -> exit 1
        (some seat is still stale or silent)
 
@@ -399,6 +410,54 @@ def silent_run(status, seat, sha):
     if isinstance(replies, bool) or replies != 0:
         return None
     return newest.get("run_id") or "?"
+
+
+def gave_up(status, seat):
+    """The run id of seat's wake the postmaster gave up on ("-" when the
+    status names no run), or None when the seat may still reply. Given up
+    is what fork-sandbox's handoff lists under "Seats whose wake failed for
+    good": the seat's crash-retry record is spent (a retries[] entry of
+    state exhausted, reason failed, or a seat_notes entry of reason
+    retry-exhausted), it has no live run, no pending retry and no held
+    wake, and its newest run did not end clean. A spent record is kept as
+    history after later wakes, so a newest run that ended clean means the
+    seat has run since, and the record no longer says anything."""
+    name = bare(seat)
+
+    def mine(r):
+        return isinstance(r, dict) and bare(r.get("agent")) == name
+    retries = [r for r in status.get("retries") or [] if mine(r)]
+    if any(r.get("state") == "pending" for r in retries):
+        return None
+    spent = any(r.get("state") == "exhausted"
+                and (r.get("reason") or "failed") == "failed" for r in retries)
+    noted = any(n.get("reason") == "retry-exhausted"
+                for n in status.get("seat_notes") or [] if mine(n))
+    if not (spent or noted):
+        return None
+    if any(mine(h) for h in status.get("held") or []):
+        return None
+    runs = [r for r in status.get("runs") or [] if mine(r)]
+    if any(r.get("state") != "harvested" for r in runs):
+        return None
+    if not runs:
+        return "-"
+    newest = max(runs, key=lambda r: str(r.get("harvested_at") or ""))
+    if newest.get("outcome") == "clean":
+        return None
+    return newest.get("run_id") or "?"
+
+
+def why_gone(status, seat, sha):
+    """Rule g: why seat will not reply on the target unless something new
+    wakes it, or None when it may still reply there."""
+    rid = silent_run(status, seat, sha)
+    if rid:
+        return "run %s" % rid
+    rid = gave_up(status, seat)
+    if rid:
+        return "wake failed for good" + ("" if rid == "-" else ", run %s" % rid)
+    return None
 
 
 def has_header(msg, name):
@@ -627,13 +686,14 @@ def judge(env, state, messages, trigger, agent, child):
     waiting.sort(key=lambda s: str(s.get("seat")))
     if any(s.get("state") in OBJECTING for s in seats):
         status = read_status(env["FS_HOOK_STATUS_FILE"])
-        silent = [(s, silent_run(status, s.get("seat"), target["sha"]))
-                  for s in waiting]
-        if all(rid for _, rid in silent):
-            names = ", ".join("%s (run %s)" % (s.get("seat"), rid)
-                              for s, rid in silent)
+        gone = [(s, why_gone(status, s.get("seat"), target["sha"]))
+                for s in waiting]
+        if all(why for _, why in gone):
+            names = ", ".join("%s (%s)" % (s.get("seat"), why)
+                              for s, why in gone)
             raise Done(0, "wake: a reviewer objects and every waiting seat "
-                          "ran silent on the target: %s (rule g)" % names)
+                          "ran silent on the target or its wake failed for "
+                          "good: %s (rule g)" % names)
     names = ", ".join("%s (%s)" % (s.get("seat"), s.get("state"))
                       for s in waiting)
     raise Done(1, "defer %s: waiting on %s (rule h)" % (agent, names))
