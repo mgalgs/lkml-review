@@ -953,6 +953,71 @@ expect "an attached digest: the settling reply wakes the author" 0 "f"
 run attached FS_HOOK_AGENT=secretary FS_HOOK_MESSAGE=m004
 expect "an attached digest holds the secretary" 3 "q" "m001"
 
+# Ensemble digests: the root opts in, @ensemble-opener's marker names the
+# child, and panel-state's ensemble.digests[].owed decides rules p and q.
+cat >> "$work/fx.py" <<'FX4'
+ENS_CHILD = "4444dddd-0000-4000-8000-000000000004"
+
+def ens_root():
+    r = root(body=ROOT_BODY.replace("f" * 40, A) + "\nBase: " + sha("e"))
+    r["headers"].append(["X-Lkml-Ensemble", "required"])
+    return r
+
+def ens_marker(seq):
+    return msg(seq, "@ensemble-opener", "Ensemble pass started.", to=["@operator"],
+               extra=[["X-Lkml-Ensemble-Started", "%s %s 1" % (ENS_CHILD, A)]])
+
+def ens_relayed(seq, items=("B1",)):
+    body = "\n".join(["### %s. finding %s" % (i, i) for i in items] +
+                     ["", "Digest-Blocking: %d" % sum(i.startswith("B") for i in items)])
+    return msg(seq, "@relay", body, sha=A, to=["@pr-author"],
+               extra=[["X-Lkml-Sub-Panel", ENS_CHILD], ["X-Lkml-Digest-Of", "e0e0e0e0"]])
+FX4
+gen ensp <<'PY'
+write(D, export([ens_root(), reviewed(2, "@core"), reviewed(3, "@tests"),
+                 reviewed(4, "@docs", cc=("@secretary",)), ens_marker(5),
+                 ens_relayed(6), ens_relayed(7, items=("N1",)),
+                 ens_relayed(8, items=("Q1",)),
+                 msg(9, "@pr-author", "Q1: it is bounded.", to=["@relay"]),
+                 relayed(10)]), status())
+PY
+run ensp FS_HOOK_MESSAGE=m006
+expect "ensemble: a digest with an open B wakes the author" 0 "p" "m006" "owes an answer"
+run ensp FS_HOOK_MESSAGE=m007
+expect "ensemble: a digest that owes nothing skips the author" 3 "p" "ensemble digest m007 owes nothing (rule p)"
+run ensp FS_HOOK_MESSAGE=m008
+expect "ensemble: a digest whose Q is answered skips the author" 3 "p" "ensemble digest m008 owes nothing (rule p)"
+run ensp FS_HOOK_MESSAGE=m010
+expect "ensemble root: a non-ensemble relayed digest still wakes by rule p" 0 "p" "is a sub-panel digest from @relay"
+
+# Rule q: the settling reply comes after an owed ensemble digest.
+gen ensq <<'PY'
+write(D, export([ens_root(), reviewed(2, "@core"), ens_marker(3), ens_relayed(4),
+                 reviewed(5, "@tests"), reviewed(6, "@docs", cc=("@secretary",)),
+                 msg(7, "@pr-author", "Verdict on v1?", to=["@secretary"])]), status())
+PY
+run ensq FS_HOOK_AGENT=secretary FS_HOOK_MESSAGE=m006
+expect "ensemble: an owed digest holds the secretary, To: the secretary or not" 3 "q" "the ensemble digest m004 is unanswered"
+run ensq FS_HOOK_MESSAGE=m006
+expect "ensemble: so rule i falls through to f and the author wakes" 0 "f"
+gen ensqok <<'PY'
+write(D, export([ens_root(), reviewed(2, "@core"), ens_marker(3), ens_relayed(4),
+                 reviewed(5, "@tests"), reviewed(6, "@docs", cc=("@secretary",)),
+                 msg(7, "@operator", "Digest-Overrule: m004 B1 -- not reachable", to=["@pr-author"])]),
+      status())
+PY
+run ensqok FS_HOOK_AGENT=secretary FS_HOOK_MESSAGE=m006
+expect "ensemble: with nothing owed the secretary closes the panel as today" 0 "o"
+run ensqok FS_HOOK_MESSAGE=m006
+expect "ensemble: and rule i skips the author as today" 3 "i"
+gen ensqtgt <<'PY'
+write(D, export([ens_root(), reviewed(2, "@core"), ens_marker(3), ens_relayed(4, items=("Q1",)),
+                 reviewed(5, "@tests"), reviewed(6, "@docs", cc=("@secretary",)),
+                 msg(7, "@pr-author", "> Q1: quoted, no answer.", to=["@relay"])]), status())
+PY
+run ensqtgt FS_HOOK_AGENT=secretary FS_HOOK_MESSAGE=m006
+expect "ensemble: a reply To: the digest's sender answers nothing by itself" 3 "q" "m004"
+
 check "main threads: no capacity read, with every variable set" "" "$(promql)"
 gen childpart <<'PY'
 write(D, export([sub_root(), sub_seat(2, "@core", "Changes-requested"),

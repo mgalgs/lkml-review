@@ -92,6 +92,10 @@ main thread, a digest the author has not answered (relayed, or attached
 to the root as sub-panel-digest.md) holds the secretary by rule q, so a
 settled panel wakes the author by rule f rather than closing round it:
 the author must take or decline the digest before the panel converges.
+An ENSEMBLE digest (the root opts in with X-Lkml-Ensemble: required; the
+digest is one panel-state lists in ensemble.digests) is judged by
+panel-state's "owed" alone, in rules p and q: it wakes the author only
+while the author owes it something, and holds the secretary for as long.
 A wake on a child thread, any seat's, by any rule, also waits for room
 on the model server (docs/cluster-panel.md, "Sub-panel capacity").
 Its LKML_CAPACITY_* settings come from the environment or from the file
@@ -167,8 +171,14 @@ The author seat, after b:
 
     c  the trigger has an X-Upstream-Head header  -> exit 0
        (the human author's push always wakes the author)
-    p  the trigger carries X-Lkml-Sub-Panel, is To: the author, and its
-       sender is not on the panel                 -> exit 0
+    p  the trigger is an ensemble digest (in panel-state's
+       ensemble.digests): its owed is true        -> exit 0
+                                     otherwise    -> exit 3
+       (the author owes it an answer, a B not overruled and not yet
+       taken into a version or a Q not answered; or it owes nothing,
+       answered, or incomplete or malformed and the operator's to re-run)
+       any other trigger carrying X-Lkml-Sub-Panel, To: the author,
+       whose sender is not on the panel           -> exit 0
        (a relayed sub-panel digest is advice for the author, not
        reviewer chatter; it wakes mid-review and after convergence
        alike. A panel seat's message is reviewer chatter, tag or not,
@@ -224,7 +234,9 @@ The secretary seat, after b:
        (a relayed one, rule p's test, or the root's attachment
        sub-panel-digest.md; answered once a later message from the
        author is a cover (X-Version), or is To: the secretary or To:
-       the digest's sender. The author owes it an answer before the
+       the digest's sender. An ensemble digest is unanswered while
+       panel-state's owed is true, whatever the envelope of the
+       author's messages. The author owes it an answer before the
        panel closes; holding the secretary here makes rule i fall
        through to f, which wakes the author)
     m  a secretary run is live, or a secretary retry is pending
@@ -418,13 +430,25 @@ def is_relayed_digest(msg, author, panel):
             and author in names_of(msg, "to"))
 
 
-def open_digest(messages, author, secretary, panel):
-    """The id of a sub-panel digest on a main thread that the author has
-    not yet answered, or None. A digest is a relayed one (rule p's test)
-    or the root's sub-panel-digest.md attachment. It counts as answered
-    once a later message from the author is a cover (X-Version), or is
-    To: the secretary or To: the digest's sender: the persona's three
-    ways of answering one, judged by their envelope, not their prose."""
+def ensemble_digests(state):
+    """panel-state's ensemble digests by message id ({} without the root's
+    opt-in). Whether one is still owed is panel-state's call, not ours."""
+    ens = state.get("ensemble")
+    digests = ens.get("digests") if isinstance(ens, dict) else None
+    return {d["message_id"]: d for d in (digests if isinstance(digests, list) else [])
+            if isinstance(d, dict) and isinstance(d.get("message_id"), str)}
+
+
+def open_digest(messages, author, secretary, panel, ensemble=None):
+    """(kind, id) of a sub-panel digest on a main thread that the author
+    has not yet answered, or None. A digest is a relayed one (rule p's
+    test) or the root's sub-panel-digest.md attachment. It counts as
+    answered once a later message from the author is a cover (X-Version),
+    or is To: the secretary or To: the digest's sender: the persona's
+    three ways of answering one, judged by their envelope, not their
+    prose. An ensemble digest (a key of `ensemble`, see ensemble_digests)
+    is judged by panel-state instead: unanswered while its owed is true."""
+    ensemble = ensemble or {}
     pending = None
     for i, m in enumerate(messages):
         if i == 0:
@@ -440,9 +464,12 @@ def open_digest(messages, author, secretary, panel):
             if (has_header(m, "X-Version") or secretary in to
                     or (pending[1] is not None and pending[1] in to)):
                 pending = None
-        if is_relayed_digest(m, author, panel):
+        if m.get("id") not in ensemble and is_relayed_digest(m, author, panel):
             pending = (m.get("id") or "?", sender_of(m))
-    return pending[0] if pending else None
+    if pending:
+        return "sub-panel", pending[0]
+    owed = [i for i, d in ensemble.items() if d.get("owed") is True]
+    return ("ensemble", owed[0]) if owed else None
 
 
 def secretary_run(status, seat, woken_on=None):
@@ -488,7 +515,7 @@ def secretary_skip(state, status, secretary, digest, child, woken_on=None):
     if push is not None and not push.get("answered"):
         return "l", "the push %s is unanswered" % push.get("message_id")
     if digest and not child:
-        return "q", "the sub-panel digest %s is unanswered" % digest
+        return "q", "the %s digest %s is unanswered" % digest
     live = secretary_run(status, secretary, woken_on)
     if live:
         return "m", "%s %s" % (secretary, live)
@@ -561,13 +588,20 @@ def judge(env, state, messages, trigger, agent, child):
                       "secretary seat %s (rule b)" % (agent, author, secretary))
     # The effective roster: the root's panel plus any escalated-in seat.
     panel = state.get("panel") or roster.get("panel") or []
-    digest = open_digest(messages, author, secretary, panel)
+    ensemble = ensemble_digests(state)
+    digest = open_digest(messages, author, secretary, panel, ensemble)
     if agent == secretary:
         decide_secretary(env, state, trigger, author, secretary, digest, child)
     if has_header(trigger, "X-Upstream-Head"):
         raise Done(0, "wake: %s is the human author's push (rule c)"
                    % env["FS_HOOK_MESSAGE"])
     sender = sender_of(trigger)
+    if env["FS_HOOK_MESSAGE"] in ensemble:
+        if ensemble[env["FS_HOOK_MESSAGE"]].get("owed") is True:
+            raise Done(0, "wake: %s is an ensemble digest the author owes "
+                          "an answer (rule p)" % env["FS_HOOK_MESSAGE"])
+        raise Done(3, "skip %s: ensemble digest %s owes nothing (rule p)"
+                   % (agent, env["FS_HOOK_MESSAGE"]))
     if is_relayed_digest(trigger, author, panel):
         raise Done(0, "wake: %s is a sub-panel digest from %s (rule p)"
                    % (env["FS_HOOK_MESSAGE"], sender))
