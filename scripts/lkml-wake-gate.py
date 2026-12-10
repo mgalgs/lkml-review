@@ -206,8 +206,9 @@ The author seat, after b:
     f  every seat is positive, overruled, blocking or question -> exit 0
        (every reviewer has answered the current version; a verdict
        panel-state reports as carried forward is a verdict, so a recheck
-       version waits only on the seats it listed and a carry version on
-       nobody; with a sub-panel digest unanswered, this is the wake on
+       version waits only on the seats it listed and the seats with
+       nothing to carry, and a carry version only on the latter; with a
+       sub-panel digest unanswered, this is the wake on
        which the author takes or declines it)
     g  some seat is blocking or question, and every seat still waiting
        ran on the current target and went silent, or its wake failed for

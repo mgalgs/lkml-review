@@ -231,8 +231,25 @@ is integrated after the seats have replied. A seat the author's handoff lists
 under "Seats whose wake failed for good" (fork-sandbox names a seat there once
 it has spent its retries and has no run in progress) is not waited for here:
 its reply will never come, so the author integrates the push without it and
-says so in the cover. The new version wakes that seat again. Convergence still
-waits for every seat.
+says so in the cover. The new version wakes that seat again, whatever its
+push mode: a full version goes to the whole roster, and a `recheck` version
+goes to the seats its pushes list plus every seat with nothing to carry
+onto it, which a seat that never answered a full version is. Convergence
+still waits for every seat.
+
+A failed seat must not wait for a push to be woken. When a reviewer blocks
+or asks a question and every seat still waited on has either run silent on
+the current target or had its wake fail for good, the wake gate wakes the
+author (rule g, under "Gating the author's and the secretary's wakes"
+below). The author then answers the block without the failed seat, counts
+that seat as blocking, and its re-roll goes to the whole roster, which
+wakes the seat again. With nothing to answer, no reviewer objecting, the
+author is not woken: the gate defers,
+the postmaster flags the thread `wake-deferred` on the author once nothing
+else wakes it, and `lkml-panel-state.py` puts a reason naming the failed
+seat first, for example `@newcomer has no verdict on v9: its wake failed on
+v7 and no version has woken it since`. A mail From `@operator` To that seat
+wakes it.
 
 A version like this is a **human-integration version**. Its cover says that a
 human author sits above the author persona and made the calls, gives
@@ -299,7 +316,7 @@ On an upstream-moved mail, `X-Lkml-Push-Mode` says how the push is handled:
 | `X-Lkml-Push-Mode` | Extra headers | Who is woken | Verdicts on the new version |
 |---|---|---|---|
 | `carry` | none | nobody (`To: @operator`) | every seat's latest verdict carries forward unchanged |
-| `recheck` | `X-Lkml-Recheck-Seats: core, tests` | `@pr-author`, who posts the version to those seats only, scoped to the new commits | seats not listed carry forward; listed seats need a fresh verdict |
+| `recheck` | `X-Lkml-Recheck-Seats: core, tests` | `@pr-author`, who posts the version to those seats, and to every other seat with nothing to carry, scoped to the new commits | seats not listed carry forward; listed seats, and a seat with nothing to carry, need a fresh verdict |
 | `escalate` | `X-Lkml-Add-Seats: security` (may be empty) and `X-Lkml-Tier: <new tier>` | `@pr-author`, who posts the version to the whole new roster | the roster becomes the root's `Panel:` plus every `X-Lkml-Add-Seats` so far; every seat needs a fresh verdict |
 | absent | none | as above | every seat needs a fresh verdict |
 
@@ -315,7 +332,14 @@ Rules that hold in every mode:
   or none, is ignored as malformed and treated as absent.
 - A carried verdict is only ever a verdict that seat actually gave on an
   earlier version of the same thread. A seat with nothing to carry still owes
-  one.
+  one. A version that owed a seat a fresh verdict (a full version, or a
+  recheck listing it) ends its chain: a seat that never answered it has
+  nothing to carry past it, however old its last verdict is. That is the
+  seat a recheck cover must also be addressed to, since nothing else wakes
+  it. A `carry` push wakes nobody, so it cannot: a push sender that sees
+  such a seat in `lkml-panel-state.py`'s output (a gating seat `stale` or
+  `silent` with `carried` false) should send `recheck` instead, which wakes
+  the author, who addresses that seat.
 - A blocking verdict carries forward as blocking. Carry never turns a
   blocker into a pass.
 - `carry` is only correct when every commit on the new head is patch-identical
@@ -469,7 +493,7 @@ job or a dashboard, should read this object and nothing else.
 | `CONVERGED` | every panel seat holds a positive verdict on the current target, or a block a ruling overruled; the secretary agrees, and the postmaster is quiet | act on `verdict`; for `RESPIN`, `bundle` gives the base (the frozen head), tip and branch |
 | `IN-PROGRESS` | work is still pending or running | wait |
 | `STALLED` | nothing is pending, but the panel has not converged | a human looks; `reasons` says why |
-| `NEEDS-OPERATOR` | the postmaster flagged the thread | a human looks; the flag reason is in `postmaster` |
+| `NEEDS-OPERATOR` | the postmaster flagged the thread | a human looks; the flag reason is in `postmaster`, and a seat whose wake failed for good is named first in `reasons` |
 | `AWAITING-OPERATOR` | a seat or the author asked @operator a question that is still open | answer it; `questions` lists them, open ones with `open: true` |
 | `CLOSED` | the postmaster has the thread upstream closed (the pull request was closed or merged, or the thread was restarted), and it had not converged | nothing; no seat will wake. `upstream_state` names the closing message, which a caller can read for why |
 | `PENDING` | only on a root that opts into the ensemble pass: the panel would sign off, but the pass for its head has not finished | wait; never merge. `pending_reason` says whether the pass is missing or running. See "Ensemble pass" |
@@ -483,7 +507,11 @@ the author's question, a new version is posted), or an @operator mail
 replies to it or is addressed to the asking seat.
 
 Every string in `reasons` names a condition that blocks `CONVERGED`. A
-`CONVERGED` object has none. The script's `--help` documents the full field
+`CONVERGED` object has none. A seat that owes a verdict on the current
+target and whose wake the postmaster gave up on (its retries spent, no run
+live, pending or held) is named first, ahead of any flag: the flag names
+whichever seat was being woken, often a deferred author, and the failed seat
+is the one a human must wake. The script's `--help` documents the full field
 list and the precedence rules.
 
 Two keys describe the frozen head. `roster.frozen_head` is the root's value.
@@ -1045,13 +1073,16 @@ agents:
   author, the gate asks `lkml-panel-state.py` whether every panel seat
   holds a verdict on the current version, and defers the wake until they
   do. A carried verdict counts as answered, so a `recheck`
-  version waits only on the seats it lists and a `carry` version on nobody;
+  version waits only on the seats it lists and the seats with nothing to
+  carry, and a `carry` version only on a seat with nothing to carry;
   a seat escalated in by a push is a panel reviewer like any other. A human
   push, mail from anyone not on the panel, and a thread with no target always
   wake the author. So does a reviewer's block or question once every seat
   still waited on has run on the current target and posted nothing, with no
   retry pending (the postmaster re-runs a deferred gate after each zero-reply
-  harvest): no reply is coming, and waiting would strand the author.
+  harvest), or had its wake fail for good: its retries spent, no run live
+  or held, and no clean run since (fork-sandbox's "Seats whose wake failed
+  for good"). No reply is coming, and waiting would strand the author.
 - **Closing in one wake.** The verdict that settles the panel (every seat
   positive, or overruled, on the current target) reaches both seats. The
   gate wakes the secretary on it to close the panel, and skips the author,
