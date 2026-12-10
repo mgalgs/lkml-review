@@ -472,6 +472,8 @@ job or a dashboard, should read this object and nothing else.
 | `NEEDS-OPERATOR` | the postmaster flagged the thread | a human looks; the flag reason is in `postmaster` |
 | `AWAITING-OPERATOR` | a seat or the author asked @operator a question that is still open | answer it; `questions` lists them, open ones with `open: true` |
 | `CLOSED` | the postmaster has the thread upstream closed (the pull request was closed or merged, or the thread was restarted), and it had not converged | nothing; no seat will wake. `upstream_state` names the closing message, which a caller can read for why |
+| `PENDING` | only on a root that opts into the ensemble pass: the panel would sign off, but the pass for its head has not finished | wait; never merge. `pending_reason` says whether the pass is missing or running. See "Ensemble pass" |
+| `FAILED` | only on a root that opts into the ensemble pass: the panel would sign off, but the pass for its head did not finish (incomplete, malformed, or out of time) | a human re-runs the pass or waives it. See "Ensemble pass" |
 
 `CLOSED` outranks every status but `CONVERGED`: a panel that converged
 before its thread closed keeps its verdict. `AWAITING-OPERATOR` ranks below
@@ -569,7 +571,9 @@ self-hosted model, without slowing the main panel or letting their findings
 block it. Its seats have no author to argue with. Its secretary writes one
 digest, which a deployment relays into the main thread. There the main
 panel's author verifies each finding and decides what to take. This section
-is the contract; the personas and the template point here.
+is the contract; the personas and the template point here. The one
+sub-panel whose digest can block is an opt-in ensemble pass ("Ensemble
+pass", below).
 
 lkml-review builds the child thread, its rules, the gate's view of it and
 the author's handling of a digest. The relay that carries the digest from
@@ -747,6 +751,136 @@ operator, nor for a retry of a failed or silent wake or a held seat's
 release. Operator mail on a child therefore wakes every seat it
 addresses without a capacity check, busy server or not, and a child
 seat whose run dies can respawn once without one.
+
+## Ensemble pass
+
+An ensemble pass is a sub-panel whose digest can **block** the main panel.
+Its seats each run one stock review of the change, unaltered, and post it;
+its secretary verifies the pooled findings and writes a digest whose
+blocking items hold sign-off until they are fixed or overruled. Several
+independent stock reviews, checked by one verifier, catch defects that any
+single review finds only some of the time.
+
+It is opt-in per thread. Everything below applies only to a main thread
+whose root carries `X-Lkml-Ensemble: required`; every other sub-panel keeps
+the advisory contract above, and a thread without the header is judged
+exactly as before. Any other value of the header is a reason (fail closed).
+
+lkml-review supplies the rules, the gate's view and the personas
+(`fleet/personas/ens-ccr.md`, `ens-cxr.md`, `ens-verifier.md`). The
+**opener** that starts a pass, the relay, and the seats' registration live
+outside this repo.
+
+### A pass
+
+A pass reviews one sha: the main thread's current frozen head (the PR's
+head), never an author's respin tip. A deployment opens one at v1 and one
+when the panel would sign off. The opener:
+
+1. Starts a child thread (`fleet/kickoffs/sub-panel.md`) whose root carries
+   `X-Lkml-Parent-Thread`, `X-Lkml-Ensemble-Pass: <sha> <attempt>` and
+   `X-Lkml-Ensemble-Base: <base sha>`, with the PR description attached as
+   `pr-description.md`. The seats and the verifier read the base from that
+   header and never compute one.
+2. Posts a **marker** into the parent: From `@ensemble-opener`, `To:` the
+   root's `From:` (it wakes nobody), carrying
+   `X-Lkml-Ensemble-Started: <child thread id> <sha> <attempt>`. It never
+   carries `X-Lkml-Sub-Panel` or `X-Lkml-Digest-Of`. A marker from any other
+   sender is ignored.
+
+The base comes from the gate (`ensemble.base`, below): the `Base: <sha>`
+line of the message that set the frozen head, the root or the newest
+upstream-moved mail for that head. With no usable line it is null, and the
+opener must not open a pass.
+
+Each seat answers once with a verdict line, so the child never waits on
+it. A seat whose tool failed posts `REVIEW FAILED:` or `SKILL
+UNAVAILABLE:` and `Question`; the verifier counts it as missing, never as
+clean, and writes `Digest-Incomplete: <seats>` above `Digest-Blocking`.
+
+The digest numbers its items `B<n>` (blocking), `Q<n>` (questions for the
+author) and `N<n>` (non-blocking), each on a heading line `### B<n>.` and
+so on, and `Digest-Blocking` equals the number of `B` items. It is relayed
+into the parent as any digest is ("The relayed digest"), carrying the
+child's `X-Review-Target`.
+
+### Resolving items
+
+On the parent:
+
+- `Digest-Overrule: <digest id> B<n> -- <reason>` from `@operator`, alone
+  on its line, removes that blocking item. The id is the relayed message's
+  or its `X-Lkml-Digest-Of`. Nobody else can overrule: not the author, not
+  `@core`.
+- A line `Q<n>: <answer>` from the author, unquoted, in a message after the
+  digest (a cover or a reply) answers that question.
+- `Digest-Waive: <sha> -- <reason>` from `@operator` says that sha needs no
+  pass.
+
+A blocking item is fixed by a new head: the next sign-off gets a new pass.
+`fleet/personas/pr-author.md`, "Ensemble digests", has the author's side.
+
+### What the gate reports
+
+`lkml-panel-state.py` adds two keys, both null on a thread without the
+opt-in:
+
+| Key | Value |
+|---|---|
+| `pending_reason` | `ensemble-pass-missing` or `ensemble-pass-running` with status `PENDING`, else null |
+| `ensemble` | `{"sha", "base", "state", "attempt", "child_thread", "started_at", "clock_from", "digest_message_id", "digest_blocking", "blocking_open", "questions_open", "overruled", "waived_by", "digests"}` |
+
+`ensemble.state` is the pass for `ensemble.sha`, judged from the newest
+attempt's marker and its child's digest:
+
+| State | When |
+|---|---|
+| `missing` | no marker for the sha |
+| `running` | a marker, no digest yet, time left |
+| `finished` | a complete, well-formed digest |
+| `failed` | the digest says `Digest-Incomplete`, or its `Digest-Blocking` disagrees with its `B` items, or 90 minutes passed with no digest (or no marker) |
+| `waived` | an `@operator` `Digest-Waive` for the sha |
+
+The 90 minutes run from the later of the secretary's `CONVERGED` message
+and the newest marker, so a re-run restarts the clock, and a pass that
+never opens still ends in `FAILED` (state `failed`, so it can be re-run).
+On a carry, whose secretary trailer is an older version's, the clock
+starts no earlier than the push that set the head.
+
+The pass changes the status only where the panel would otherwise be
+`CONVERGED` with `SIGNED-OFF`. A `RESPIN` convergence is untouched. In that
+place:
+
+- `missing` or `running`: `PENDING`, with `pending_reason`;
+- `failed`: `FAILED`, with a reason saying why;
+- `finished` with a `B` item not overruled, or a `Q` item unanswered: a
+  reason naming the ids, so the thread reads `IN-PROGRESS` or `STALLED`;
+- `finished` with nothing open, or `waived`: `CONVERGED`, `SIGNED-OFF`.
+
+`ensemble.digests` lists every ensemble digest on the parent with `owed`:
+whether the author still owes it something (a `B` item no later cover of
+the author's has addressed, or a `Q` item unanswered). An incomplete or
+malformed digest owes nothing.
+
+### The wake gate
+
+For an ensemble digest the gate reads `owed` from the panel state:
+
+- Rule p wakes the author on an ensemble digest only when it is owed. A
+  clean pass after sign-off wakes nobody.
+- Rule q holds the secretary while an ensemble digest is owed, in place
+  of the cover / reply test above.
+
+### Re-running a pass
+
+A `FAILED` pass is re-run by asking the opener for the next attempt; it
+opens one only on that explicit ask, never on other activity. With
+fork-sandbox's postmaster that is:
+
+    FS_ENSEMBLE_RERUN=1 fork-sandbox-postmaster.sh hook fire --thread <tid> --event on-quiescent
+
+The new attempt's marker restarts the clock, and its digest is the one that
+counts. The alternative is an `@operator` `Digest-Waive`.
 
 ## Configuring the fleet
 
