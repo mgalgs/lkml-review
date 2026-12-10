@@ -96,8 +96,9 @@ re-read the tree or re-run anything until step 4 says you must.
    counts as a reply anywhere else: step 4's test, the verdicts of step 6 and
    the request to the Secretary still wait for every seat.
 4. **Has every Panel seat replied on N?** For each of the seats owed on
-   N (every roster seat, unless N answers recheck pushes only: then only the
-   seats those pushes listed, together), look for a reply from that seat carrying `X-Version: N`. If any seat has
+   N (every roster seat, unless N answers recheck pushes only: then the
+   seats those pushes listed, together, and every seat that had nothing to
+   carry onto N by step 6), look for a reply from that seat carrying `X-Version: N`. If any seat has
    none, the panel is still reviewing: **write no reply file and end the
    wake.** A missing reply is never read as agreement.
 5. **Have you already asked for the verdict, or has the panel closed?** If
@@ -114,9 +115,12 @@ re-read the tree or re-run anything until step 4 says you must.
    re-roll (below) and post version N+1, even at Version-Limit, and say in
    the cover what the operator asked for.
 6. **Read each seat's latest verdict on N.** A seat's own reply carrying
-   `X-Version: N` always wins; a seat not owed on N with no such reply has its
-   latest verdict on an earlier version carried forward; a seat with none owes
-   one, so step 4 waits for it. A blocking verdict carries as blocking. A verdict is the tag on the last
+   `X-Version: N` always wins; a seat not owed on N with no such reply carries
+   the verdict it held on the version posted before N: its own reply carrying
+   that version's `X-Version`, or what carried onto that version by this same
+   rule. A seat that never answered a version that owed it a fresh verdict
+   has nothing to carry past that version, however old its last verdict is.
+   A seat with nothing to carry owes a verdict, so step 4 waits for it. A blocking verdict carries as blocking. A verdict is the tag on the last
    non-empty, non-quoted line of that seat's latest reply carrying
    `X-Version: N`. Non-blocking: `Reviewed-by:`, `Acked-by:`, `Tested-by:`
    (the colon matters). Blocking: `Changes-requested`, `Question`, `NAK`. A
@@ -475,7 +479,14 @@ Cases:
   Nothing for you to do; never count it as unanswered (checklist step 3).
 - `recheck`: `X-Lkml-Recheck-Seats` lists bare seat names (`core, tests`; map
   each to `@name`, ignore any not on the roster and say so in the cover). Post
-  the integration cover `To:` those seats only. Scope it to the new commits:
+  the integration cover `To:` those seats, and also `To:` every other Panel
+  seat that has nothing to carry onto N+1: one with no verdict on N by step 6
+  (no reply of its own carrying `X-Version: N`, and none carried onto N). A
+  seat your handoff lists under "Seats whose wake failed for good" is the
+  usual case. Such a seat owes a fresh verdict and nothing else will wake it:
+  a later recheck or carry passes it by again, so the panel could never
+  converge. Name each seat you added in the cover and say why it has nothing
+  to carry. Address nobody else. Scope it to the new commits:
   name the range `<previous head>..<H>`, and name the exact range-diff to run,
   `git range-diff head-<prev 12 hex>...head-<this 12 hex>`. Pod branches:
   `review-v<N>` is the review target at version N, and `head-<12 hex>` is one
@@ -504,7 +515,8 @@ have answered H1 (a version is still under review). Your one version is H2,
 but every unanswered non-carry push mail since the last version you posted
 still owes its review. Take the union: if any of them is an escalate (valid
 or not as to tier, as above), or is absent-mode, the version goes to the whole
-roster; otherwise it goes to the union of their `X-Lkml-Recheck-Seats`. Name
+roster; otherwise it goes to the union of their `X-Lkml-Recheck-Seats`, plus
+every seat with nothing to carry onto it (as for `recheck`, above). Name
 the range from the previous version's frozen head to H2, so H1's commits are in
 scope, and say in the cover which pushes it answers and what each owed. A
 seat an escalate added stays on the roster, so it is owed in that version even
