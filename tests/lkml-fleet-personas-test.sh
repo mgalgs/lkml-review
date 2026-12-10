@@ -997,8 +997,17 @@ has "$pra" 'A push never aborts a round.' \
     "pr-author.md never lets a push abort a round"
 has_flat "$pra" 'a seat your handoff lists under "Seats whose wake failed for good" owes no reply on N' \
     "pr-author.md integrates a push without a seat whose wake failed for good"
-has_flat "$pra" 'That list never counts as a reply anywhere else' \
+has_flat "$pra" 'Outside this test and step 4'"'"'s one exception, that list never counts as a reply' \
     "pr-author.md still waits for every seat before convergence"
+# The wake gate's rule g wakes the author when a seat objects and every seat
+# still waited on ran silent or failed for good. Step 4 used to end that
+# wake too, so the block went unanswered and nothing woke the failed seat.
+has_flat "$pra" 'when every owed seat with no reply on N is listed in your handoff under "Seats whose wake failed for good", and some seat'"'"'s reply on N blocks or asks a Question, do not end the wake' \
+    "pr-author.md answers a block past a seat whose wake failed for good"
+has_flat "$pra" 'count each listed seat as blocking, so you never ask the Secretary for a verdict past it' \
+    "pr-author.md never asks the Secretary past a failed seat"
+has_flat "$pra" 'A re-roll goes `To:` the whole roster, which wakes the listed seats again' \
+    "pr-author.md says the re-roll wakes the failed seat again"
 has_flat "$pra" 'which seats had no reply on vN because their wake failed' \
     "pr-author.md names the failed seats in the cover"
 # A recheck version wakes only the seats it lists. A seat with no verdict to

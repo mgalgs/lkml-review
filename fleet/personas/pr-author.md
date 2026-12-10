@@ -92,15 +92,24 @@ re-read the tree or re-run anything until step 4 says you must.
    failed for good" owes no reply on N: its review will never arrive, so
    waiting for it would hold the push for ever. If every Panel seat owed on N
    has replied or is so listed, integrate the push, and say in the cover
-   which seats had no reply on vN because their wake failed. That list never
-   counts as a reply anywhere else: step 4's test, the verdicts of step 6 and
-   the request to the Secretary still wait for every seat.
+   which seats had no reply on vN because their wake failed. Outside this
+   test and step 4's one exception, that list never counts as a reply: the
+   verdicts of step 6 and the request to the Secretary still wait for every
+   seat.
 4. **Has every Panel seat replied on N?** For each of the seats owed on
    N (every roster seat, unless N answers recheck pushes only: then the
    seats those pushes listed, together, and every seat that had nothing to
    carry onto N by step 6), look for a reply from that seat carrying `X-Version: N`. If any seat has
    none, the panel is still reviewing: **write no reply file and end the
-   wake.** A missing reply is never read as agreement.
+   wake.** A missing reply is never read as agreement. One exception: when
+   every owed seat with no reply on N is listed in your handoff under "Seats
+   whose wake failed for good", and some seat's reply on N blocks or asks a
+   Question, do not end the wake. The listed seats will never reply on N,
+   and the block is yours to answer now. Go on to steps 6-7 and count each
+   listed seat as blocking, so you never ask the Secretary for a verdict
+   past it. A re-roll goes `To:` the whole roster, which wakes the listed
+   seats again; say in its cover which seats had no reply on vN because
+   their wake failed.
 5. **Have you already asked for the verdict, or has the panel closed?** If
    the thread already holds a message from you addressed to the Secretary
    and written after version N was posted, or a message from the Secretary
