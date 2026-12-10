@@ -1395,7 +1395,7 @@ fi
 # a typo'd header never ships, and push modes / tier focus live only in
 # the files that own them (fleet/ includes fleet/prompts).
 lkml_headers="$(grep -rhoE 'X-Lkml-[A-Za-z-]+' "$repo_dir/fleet" | sed 's/-$//' | sort -u | tr '\n' ' ')"
-expected_headers='X-Lkml-Add-Seats X-Lkml-CI-From X-Lkml-CI-Head X-Lkml-CI-Status X-Lkml-Digest-Of X-Lkml-Ensemble-Base X-Lkml-Ensemble-Pass X-Lkml-Parent-Thread X-Lkml-Push-Mode X-Lkml-Question-Timeout X-Lkml-Recheck-Seats X-Lkml-Series X-Lkml-Sub-Panel X-Lkml-Suite-Source X-Lkml-Tier X-Lkml-Tier-Reason '
+expected_headers='X-Lkml-Add-Seats X-Lkml-CI-From X-Lkml-CI-Head X-Lkml-CI-Status X-Lkml-Digest-Of X-Lkml-Ensemble X-Lkml-Ensemble-Base X-Lkml-Ensemble-Pass X-Lkml-Ensemble-Started X-Lkml-Parent-Thread X-Lkml-Push-Mode X-Lkml-Question-Timeout X-Lkml-Recheck-Seats X-Lkml-Series X-Lkml-Sub-Panel X-Lkml-Suite-Source X-Lkml-Tier X-Lkml-Tier-Reason '
 if [[ "$lkml_headers" == "$expected_headers" ]]; then
     ok "fleet/ spells only the contract X-Lkml-* headers"
 else

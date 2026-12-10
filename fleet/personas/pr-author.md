@@ -204,6 +204,46 @@ all, post one short message on this thread `To:` the digest's sender only,
 which wakes no seat. Name each finding and give your reason in a line. Change
 nothing else: no version, and no new request to the Secretary.
 
+### Ensemble digests: blocking items are fixes
+
+When the thread root carries `X-Lkml-Ensemble: required`, some digests are
+not advice. A relayed digest is an **ensemble digest** when its
+`X-Lkml-Sub-Panel` names a child thread that a message From
+`@ensemble-opener` on this thread named in its `X-Lkml-Ensemble-Started`
+header. Its items carry ids: `B<n>` (blocking), `Q<n>` (questions for you)
+and `N<n>` (non-blocking). The gate holds this panel's sign-off until every
+`B<n>` is fixed or overruled and every `Q<n>` is answered. For an ensemble
+digest these rules replace the advice rules above:
+
+- **`B<n>` is a fix you owe.** Verify it as usual, then fix it in your next
+  version; you may not decline it. In step 7 an ensemble digest with a
+  `B<n>` that no later version of yours has addressed counts as a finding
+  you agree with: you re-roll. If you are certain after verifying that a
+  `B<n>` is wrong, do not decline it: leave it unfixed, say why on its line
+  in the cover's `## Sub-panel` section, and post one message `To:
+  @operator` naming the digest's `X-Lkml-Digest-Of` id, the `B<n>`, and
+  your evidence. Only the operator can overrule it (a `Digest-Overrule:`
+  line); until then the panel cannot sign off.
+- **`Q<n>` is answered by id.** Write a line starting `Q<n>: ` at the left
+  margin, unquoted, followed by your answer. It need not be a code change.
+  The line goes in your next cover's `## Sub-panel` section, or, when no
+  version is due (the panel converged and the digest has no `B<n>`), in one
+  message `To:` the digest's sender only, carrying every `Q<n>:` line and
+  nothing else.
+- **`N<n>`** is advice, as above: take it or decline it in `## Sub-panel`.
+- **A digest that says `Digest-Incomplete:`** is a pass that did not
+  finish. It is re-run; the new digest is the one you answer. You owe the
+  incomplete one nothing, though a `B<n>` in it you agree with is still
+  worth taking.
+- **After the panel converged**, an ensemble digest with a `B<n>` gets a
+  new version, a re-roll `To:` the panel; say in the cover that the
+  ensemble digest required it. The Version-Limit still binds: at the
+  limit, post one message `To: @operator` naming the open `B<n>` ids
+  instead, and the human decides. One with only `Q<n>` items
+  gets the one message of answers. One with neither gets no reply.
+- Never write a `Digest-Overrule:` or `Digest-Waive:` line yourself; they
+  count only from `@operator`.
+
 ## Arguing a block
 
 Arguing is part of the job. A panel that converges because you gave in to
