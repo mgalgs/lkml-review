@@ -416,6 +416,24 @@ on it, nothing carried) while no message since that version was posted
 names it will never be woken: a reason says so. Not raised while the
 newest push is unanswered, since the author's cover is still owed.
 
+Failed wakes -- a seat that owes a fresh verdict on the current target
+(stale or silent: nothing on it, nothing carried) and whose wake the
+postmaster gave up on is the seat a stuck panel waits on. Given up is
+what fork-sandbox's handoff lists under "Seats whose wake failed for
+good", read as lkml-wake-gate.py's rule g reads it: a retries[] entry of
+state exhausted and reason failed, or a seat_notes entry of reason
+retry-exhausted; no live run, no pending retry, no held seat; and a
+newest run that did not end clean (a clean one means the seat ran since,
+and the spent record is history). Its reason names the seat, the version
+its newest run reviewed, and whether anything addressed it after that
+run's trigger: "@newcomer has no verdict on v9: its wake failed on v7 and
+no version has woken it since", or "..., and it has not run since <id>
+addressed it", or, with the trigger not on the thread, "its wake failed
+for good on v7, its retries spent". These reasons come first in
+"reasons": the postmaster's flag names whichever seat was being woken (a
+deferred author, say), and this is the seat a human must look at. An
+advisory seat's goes to advisory_notes instead.
+
 Operator questions and the timeout -- a message from a seat on the
 effective panel, or from the roster's Author, that carries the `Question`
 tag and names @operator among its To/Cc recipients is an operator
@@ -1882,6 +1900,69 @@ def unaddressed_seats(seats, msgs, target, since):
     return out
 
 
+def failed_for_good(status, seat):
+    """-> seat's newest run (a runs[] entry, {} when it has none) when the
+    postmaster gave up on its wake, else None. Read as lkml-wake-gate.py's
+    rule g reads it, and as fork-sandbox's handoff names a seat under
+    "Seats whose wake failed for good": a retries[] entry of state
+    exhausted and reason failed, or a seat_notes entry of reason
+    retry-exhausted; no live run, no pending retry, no held wake; and a
+    newest run that did not end clean (a spent record is kept as history,
+    so a clean one means the seat has run since)."""
+    name = seat.lstrip("@")
+
+    def mine(r):
+        return isinstance(r, dict) and str(r.get("agent") or "").strip().lstrip("@") == name
+    retries = [r for r in status.get("retries") or [] if mine(r)]
+    if any(r.get("state") == "pending" for r in retries):
+        return None
+    spent = any(r.get("state") == "exhausted"
+                and (r.get("reason") or "failed") == "failed" for r in retries)
+    notes = status.get("seat_notes")
+    noted = any(n.get("reason") == "retry-exhausted"
+                for n in (notes if isinstance(notes, list) else []) if mine(n))
+    if not (spent or noted) or any(mine(h) for h in status.get("held") or []):
+        return None
+    runs = [r for r in status.get("runs") or [] if mine(r)]
+    if any(r.get("state") != "harvested" for r in runs):
+        return None
+    if not runs:
+        return {}
+    newest = max(runs, key=lambda r: str(r.get("harvested_at") or ""))
+    return None if newest.get("outcome") == "clean" else newest
+
+
+def failed_seats(seats, msgs, status, target):
+    """A (seat, reason) per seat that owes a fresh verdict on `target`
+    (stale or silent: nothing on it, nothing carried) and whose wake the
+    postmaster gave up on (failed_for_good). Nothing wakes such a seat but
+    a new message addressed to it, so the reason names it, the version its
+    failed run reviewed, and whether anything has addressed it since that
+    run's trigger: the seat a stuck panel is actually waiting on."""
+    out = []
+    for s in seats:
+        if s["state"] not in ("stale", "silent"):
+            continue
+        run = failed_for_good(status, s["seat"])
+        if run is None:
+            continue
+        ver, rsha = opt_int(run.get("review_target_version")), run.get("review_target_sha")
+        where = (f" on v{ver}" if ver is not None
+                 else f" on ({rsha[:8]})" if isinstance(rsha, str) and rsha else "")
+        trig = next((m for m in msgs if m["ok"] and m["id"] == run.get("trigger")), None)
+        if trig is None:
+            since = f" for good{where}, its retries spent"
+        else:
+            later = [m for m in msgs if m["ok"] and m["seq"] > trig["seq"]
+                     and s["seat"] in m["to"] + m["cc"]]
+            since = (f"{where}, and it has not run since {later[0]['id']} "
+                     f"addressed it" if later
+                     else f"{where} and no version has woken it since")
+        out.append((s["seat"], f"{s['seat']} has no verdict on "
+                               f"{ver_label(target)}: its wake failed{since}"))
+    return out
+
+
 def judge_seat(seat, msgs, target, suite_seats=(), carry_chain=(),
                recheck=False, answered=None):
     """-> (seat entry, reason|None) for one panel seat. `carry_chain` is
@@ -2831,6 +2912,12 @@ def build_state(export, status, now):
         for seat, why in unaddressed_seats(seats, msgs, target,
                                            versions[cur]["seq"]):
             note_or_reason(seat, why)
+    # A seat whose wake failed for good is what a stuck panel waits on, and
+    # a flag names whichever seat was being woken (often the author): the
+    # reason naming the stuck seat goes first, where a reader looks.
+    failed = failed_seats(seats, msgs, status, target) if target else []
+    notes += [why for seat, why in failed if seat in advisory]
+    reasons[:0] = [why for seat, why in failed if seat not in advisory]
 
     seats_ok = bool(gating) and all(s["state"] in done_states for s in gating)
     sec_says_converged = (secretary is not None and secretary["on_target"]
