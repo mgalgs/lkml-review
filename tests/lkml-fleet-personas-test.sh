@@ -153,7 +153,7 @@ for name in $reviewers; do
         no "$name.md repeats no protocol section heading" "found: $dup"
     fi
 done
-for name in ci author distiller secretary pr-author; do
+for name in ci author distiller secretary pr-author ens-ccr ens-cxr ens-verifier; do
     check "$name names no protocol (machinery keeps its own text)" "" "$(frontmatter_protocol "$personas_dir/$name.md")"
 done
 # The protocol opens with the blank line that ends the role text, so a
@@ -271,10 +271,10 @@ for f in "$texts_dir"/*.md; do
         no "$name's Reply format section matches $baseline_name's" "section text diverges"
     fi
 done
-if (( count == 14 )); then
-    ok "fleet/personas holds exactly fourteen personas"
+if (( count == 17 )); then
+    ok "fleet/personas holds exactly seventeen personas"
 else
-    no "fleet/personas holds exactly fourteen personas" "found $count"
+    no "fleet/personas holds exactly seventeen personas" "found $count"
 fi
 if [[ -n "$baseline" && -n "${pr_author_reply_format:-}" ]]; then
     if [[ "$pr_author_reply_format" == "$baseline"* ]]; then
@@ -381,7 +381,7 @@ has "$texts_dir/author.md" 'Your lane is the whole series' \
 # by mirroring the kickoff's own Cc, plus a map sent To: @panel that
 # spawned the whole panel before wave one's promised ordering had
 # played out. The Addressing the distiller section is the fix, pinned
-# the same way as Triage: present and byte-identical across the thirteen
+# the same way as Triage: present and byte-identical across the sixteen
 # non-distiller personas, and absent from distiller.md, which carries
 # the opposite-direction rule instead.
 extract_addressing_distiller() {
@@ -423,14 +423,14 @@ for f in "$texts_dir"/*.md; do
         no "$name's Addressing the distiller section matches $addressing_baseline_name's" "section text diverges"
     fi
 done
-if (( addressing_count == 13 )); then
-    ok "Addressing the distiller section appears in exactly the thirteen non-distiller personas"
+if (( addressing_count == 16 )); then
+    ok "Addressing the distiller section appears in exactly the sixteen non-distiller personas"
 else
-    no "Addressing the distiller section appears in exactly the thirteen non-distiller personas" "found in $addressing_count"
+    no "Addressing the distiller section appears in exactly the sixteen non-distiller personas" "found in $addressing_count"
 fi
 
-# The byte-identity comparison above only proves the thirteen copies agree
-# with each other -- it would pass just as green if all thirteen were
+# The byte-identity comparison above only proves the sixteen copies agree
+# with each other -- it would pass just as green if all sixteen were
 # edited to say nothing at once. Pin the load-bearing content itself,
 # the same way the Reply format and Triage sections are backed by
 # content assertions above, not just mutual comparison.
@@ -578,7 +578,7 @@ for name in $reviewers; do
         no "$name's verdict section sits right before Triage the wake first" "next heading: '$next_heading'"
     fi
 done
-for name in ci author distiller secretary pr-author; do
+for name in ci author distiller secretary pr-author ens-ccr ens-cxr ens-verifier; do
     if [[ -z "$(extract_verdict_section "$texts_dir/$name.md")" ]]; then
         ok "$name.md does not carry the reviewer verdict section"
     else
@@ -1205,7 +1205,7 @@ for name in $reviewers; do
         no "$name's tier focus section sits right before the verdict section" "next heading: '$next_heading'"
     fi
 done
-for name in ci author distiller secretary pr-author; do
+for name in ci author distiller secretary pr-author ens-ccr ens-cxr ens-verifier; do
     if [[ -z "$(extract_tier_scope "$texts_dir/$name.md")" ]]; then
         ok "$name.md does not carry the tier focus section"
     else
@@ -1395,7 +1395,7 @@ fi
 # a typo'd header never ships, and push modes / tier focus live only in
 # the files that own them (fleet/ includes fleet/prompts).
 lkml_headers="$(grep -rhoE 'X-Lkml-[A-Za-z-]+' "$repo_dir/fleet" | sed 's/-$//' | sort -u | tr '\n' ' ')"
-expected_headers='X-Lkml-Add-Seats X-Lkml-CI-From X-Lkml-CI-Head X-Lkml-CI-Status X-Lkml-Digest-Of X-Lkml-Parent-Thread X-Lkml-Push-Mode X-Lkml-Question-Timeout X-Lkml-Recheck-Seats X-Lkml-Series X-Lkml-Sub-Panel X-Lkml-Suite-Source X-Lkml-Tier X-Lkml-Tier-Reason '
+expected_headers='X-Lkml-Add-Seats X-Lkml-CI-From X-Lkml-CI-Head X-Lkml-CI-Status X-Lkml-Digest-Of X-Lkml-Ensemble-Base X-Lkml-Ensemble-Pass X-Lkml-Parent-Thread X-Lkml-Push-Mode X-Lkml-Question-Timeout X-Lkml-Recheck-Seats X-Lkml-Series X-Lkml-Sub-Panel X-Lkml-Suite-Source X-Lkml-Tier X-Lkml-Tier-Reason '
 if [[ "$lkml_headers" == "$expected_headers" ]]; then
     ok "fleet/ spells only the contract X-Lkml-* headers"
 else
