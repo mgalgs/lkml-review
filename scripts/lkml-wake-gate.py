@@ -222,7 +222,9 @@ The author seat, after b:
        reason failed, or a seat_notes[] entry of reason retry-exhausted;
        no live run, no pending retry, no held wake; and its newest run, if
        any, did not end clean (outcome "clean" means it has run since, and
-       the spent record is history). Such a seat replies to nothing until
+       the spent record is history), and no message after that run's
+       trigger is To it (that wake is owed, possibly deferred on a fetch,
+       which the status does not list). Such a seat replies to nothing until
        a new message wakes it, whatever target it failed on. Waiting on
        either would strand the author: nothing else will reply, and the
        author's next version is what wakes a failed seat again. A waiting
@@ -413,7 +415,7 @@ def silent_run(status, seat, sha):
     return newest.get("run_id") or "?"
 
 
-def gave_up(status, seat):
+def gave_up(status, seat, messages):
     """The run id of seat's wake the postmaster gave up on ("-" when the
     status names no run), or None when the seat may still reply. Given up
     is what fork-sandbox's handoff lists under "Seats whose wake failed for
@@ -422,7 +424,9 @@ def gave_up(status, seat):
     retry-exhausted), it has no live run, no pending retry and no held
     wake, and its newest run did not end clean. A spent record is kept as
     history after later wakes, so a newest run that ended clean means the
-    seat has run since, and the record no longer says anything."""
+    seat has run since, and the record no longer says anything. A message
+    To the seat after that run's trigger owes it a wake the status may not
+    show (a fetch-miss defer is in none of its lists), so it may reply."""
     name = bare(seat)
 
     def mine(r):
@@ -446,16 +450,24 @@ def gave_up(status, seat):
     newest = max(runs, key=lambda r: str(r.get("harvested_at") or ""))
     if newest.get("outcome") == "clean":
         return None
+    woke = [m.get("seq") for m in messages
+            if m.get("id") == newest.get("trigger")]
+    if woke and isinstance(woke[0], int) and any(
+            isinstance(m.get("seq"), int) and m["seq"] > woke[0]
+            and isinstance(m.get("to"), list)
+            and any(bare(n) == name for n in m["to"] if isinstance(n, str))
+            for m in messages):
+        return None
     return newest.get("run_id") or "?"
 
 
-def why_gone(status, seat, sha):
+def why_gone(status, seat, sha, messages):
     """Rule g: why seat will not reply on the target unless something new
     wakes it, or None when it may still reply there."""
     rid = silent_run(status, seat, sha)
     if rid:
         return "run %s" % rid
-    rid = gave_up(status, seat)
+    rid = gave_up(status, seat, messages)
     if rid:
         return "wake failed for good" + ("" if rid == "-" else ", run %s" % rid)
     return None
@@ -687,7 +699,7 @@ def judge(env, state, messages, trigger, agent, child):
     waiting.sort(key=lambda s: str(s.get("seat")))
     if any(s.get("state") in OBJECTING for s in seats):
         status = read_status(env["FS_HOOK_STATUS_FILE"])
-        gone = [(s, why_gone(status, s.get("seat"), target["sha"]))
+        gone = [(s, why_gone(status, s.get("seat"), target["sha"], messages))
                 for s in waiting]
         if all(why for _, why in gone):
             names = ", ".join("%s (%s)" % (s.get("seat"), why)

@@ -1081,8 +1081,9 @@ agents:
   still waited on has run on the current target and posted nothing, with no
   retry pending (the postmaster re-runs a deferred gate after each zero-reply
   harvest), or had its wake fail for good: its retries spent, no run live
-  or held, and no clean run since (fork-sandbox's "Seats whose wake failed
-  for good"). No reply is coming, and waiting would strand the author.
+  or held, no clean run since, and no message To it since its failed run's
+  trigger (fork-sandbox's "Seats whose wake failed for good"). No reply is
+  coming, and waiting would strand the author.
 - **Closing in one wake.** The verdict that settles the panel (every seat
   positive, or overruled, on the current target) reaches both seats. The
   gate wakes the secretary on it to close the panel, and skips the author,

@@ -655,6 +655,33 @@ PY
 run gfailedpositive FS_HOOK_MESSAGE=m003
 expect "no seat objects: a failed seat alone is the operator's, keep waiting" 1 "h" "@docs (silent)"
 
+# A message To the failed seat after its failed run's trigger owes it a
+# wake the status may not list (a fetch-miss defer is in none of runs[],
+# retries[] or held[]), so the seat may still reply. A Cc wakes a seat
+# only by fleet config, so it does not count.
+gen gfailedowed <<'PY'
+e = export([root(), msg(2, "@operator", "Please review v1.", to=["@docs"]),
+            reviewed(3, "@core"), msg(4, "@tests", "Changes-requested: the loop leaks.",
+                                      sha=A, ver=1)])
+r = run_rec("docs", "r-docs", sha=B, trigger="m001")
+r.update(outcome="failed")
+write(D, e, status(runs=[r], retries=[retry_rec("docs", state="exhausted", reason="failed")]))
+PY
+run gfailedowed FS_HOOK_MESSAGE=m004
+expect "a message To the failed seat since its run's trigger: its wake is owed, keep waiting" 1 "h"
+
+gen gfailedcc <<'PY'
+e = export([root(), msg(2, "@operator", "FYI.", to=["@operator"], cc=["@docs"]),
+            reviewed(3, "@core"), msg(4, "@tests", "Changes-requested: the loop leaks.",
+                                      sha=A, ver=1)])
+r = run_rec("docs", "r-docs", sha=B, trigger="m001")
+r.update(outcome="failed")
+write(D, e, status(runs=[r], retries=[retry_rec("docs", state="exhausted", reason="failed")]))
+PY
+run gfailedcc FS_HOOK_MESSAGE=m004
+expect "only a Cc to the failed seat since its run's trigger: still failed for good" 0 "g" \
+    "@docs (wake failed for good, run r-docs)"
+
 printf '\n== escalate: the effective roster ==\n'
 gen esc <<'PY'
 # The root's panel is core/tests/docs; the human's push escalated in
