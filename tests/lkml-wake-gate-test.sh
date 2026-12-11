@@ -540,6 +540,148 @@ PY
 run gpositive FS_HOOK_MESSAGE=m003
 expect "no seat objects: the author has nothing to answer, keep waiting" 1 "h"
 
+printf '\n== rule g: a waiting seat whose wake failed for good ==\n'
+# The postmaster gave up on @docs: every attempt crashed, its retries are
+# spent, and it has no run in progress. Its failed run reviewed an OLDER
+# target (a full version it never answered), so it has no run at all at
+# the current one: the silent-run test alone kept the author waiting until
+# the thread was flagged wake-deferred.
+gen gfailed <<'PY'
+r = run_rec("docs", "r-docs", sha=B)
+r.update(outcome="failed")
+write(D, objecting(), status(runs=[run_rec("core", "r-core", replies=1), r],
+                             retries=[retry_rec("docs", state="exhausted", reason="failed")]))
+PY
+run gfailed FS_HOOK_MESSAGE=m003
+expect "a seat blocks, the waiting seat's wake failed for good on an older target" 0 "g" \
+    "@docs (wake failed for good, run r-docs)"
+
+gen gfailedat <<'PY'
+r = run_rec("@docs", "r-docs", sha=B)
+r.update(outcome="failed")
+write(D, objecting(), status(runs=[r],
+                             retries=[retry_rec("@docs", state="exhausted", reason="failed")]))
+PY
+run gfailedat FS_HOOK_MESSAGE=m003
+expect "retries[] and runs[] agents in '@' form still match" 0 "g"
+
+gen gfailednorun <<'PY'
+write(D, objecting(), status(retries=[retry_rec("docs", state="exhausted", reason=None)]))
+PY
+run gfailednorun FS_HOOK_MESSAGE=m003
+expect "a spent retry with no run recorded (reason absent reads failed)" 0 "g" \
+    "@docs (wake failed for good)"
+
+gen gfailednote <<'PY'
+r = run_rec("docs", "r-docs", sha=B)
+r.update(outcome="failed")
+write(D, objecting(), status(runs=[r], seat_notes=[
+    {"agent": "docs", "reason": "retry-exhausted", "at": "2026-03-02T10:31:00Z",
+     "run_id": "r-docs"}]))
+PY
+run gfailednote FS_HOOK_MESSAGE=m003
+expect "a seat note saying its retries were spent" 0 "g" "@docs (wake failed for good, run r-docs)"
+
+gen gfailedmixed <<'PY'
+e = export([root(), msg(2, "@tests", "Changes-requested: the loop leaks.", sha=A, ver=1)])
+r = run_rec("docs", "r-docs", sha=B)
+r.update(outcome="failed")
+write(D, e, status(runs=[run_rec("core", "r-core"), r],
+                   retries=[retry_rec("docs", state="exhausted", reason="failed")]))
+PY
+run gfailedmixed
+expect "one waiting seat ran silent, the other failed for good" 0 "g" \
+    "@core (run r-core)" "@docs (wake failed for good, run r-docs)"
+
+gen gfailedlive <<'PY'
+r = run_rec("docs", "r-docs", sha=B)
+r.update(outcome="failed")
+write(D, objecting(), status(runs=[r, run_rec("docs", "r-docs-2", state="live")],
+                             retries=[retry_rec("docs", state="exhausted", reason="failed")]))
+PY
+run gfailedlive FS_HOOK_MESSAGE=m003
+expect "a spent retry but a live run: the seat may still reply, keep waiting" 1 "h" "@docs (silent)"
+
+gen gfailedheld <<'PY'
+r = run_rec("docs", "r-docs", sha=B)
+r.update(outcome="failed")
+write(D, objecting(), status(runs=[r],
+                             retries=[retry_rec("docs", state="exhausted", reason="failed")],
+                             held=[{"agent": "docs", "trigger": "m003", "age_s": 5}]))
+PY
+run gfailedheld FS_HOOK_MESSAGE=m003
+expect "a spent retry but a held wake: the seat will run, keep waiting" 1 "h"
+
+gen gfailedpending <<'PY'
+r = run_rec("docs", "r-docs", sha=B)
+r.update(outcome="failed")
+write(D, objecting(), status(runs=[r], retries=[retry_rec("docs", state="pending", reason="failed")],
+                             seat_notes=[{"agent": "docs", "reason": "retry-exhausted",
+                                          "at": "2026-03-02T10:31:00Z", "run_id": None}]))
+PY
+run gfailedpending FS_HOOK_MESSAGE=m003
+expect "a stale note but a pending retry: keep waiting" 1 "h"
+
+gen gfailedsince <<'PY'
+# The spent record is history: @docs ran clean after it, on an older
+# target, so nothing says it will not be woken and reply on this one.
+r1 = run_rec("docs", "r-docs-1", sha=B, at="2026-03-02T10:20:00Z")
+r1.update(outcome="failed")
+r2 = run_rec("docs", "r-docs-2", sha=B, replies=1, at="2026-03-02T10:30:00Z")
+write(D, objecting(), status(runs=[r1, r2],
+                             retries=[retry_rec("docs", state="exhausted", reason="failed")]))
+PY
+run gfailedsince FS_HOOK_MESSAGE=m003
+expect "the seat's newest run ended clean since the spent retry: keep waiting" 1 "h"
+
+gen gfailedother <<'PY'
+r = run_rec("docs", "r-docs", sha=B)
+r.update(outcome="failed")
+write(D, objecting(), status(runs=[r], retries=[
+    retry_rec("docs", state="recovered", reason="failed"),
+    retry_rec("docs", state="exhausted", reason="malformed"),
+    retry_rec("core", state="exhausted", reason="failed")], seat_notes=[
+    {"agent": "docs", "reason": "wake-exit", "at": "2026-03-02T10:31:00Z", "run_id": "r-docs"}]))
+PY
+run gfailedother FS_HOOK_MESSAGE=m003
+expect "recovered, malformed, another seat's or another note's record: keep waiting" 1 "h"
+
+gen gfailedpositive <<'PY'
+e = export([root(), reviewed(2, "@core"), reviewed(3, "@tests")])
+r = run_rec("docs", "r-docs", sha=B)
+r.update(outcome="failed")
+write(D, e, status(runs=[r], retries=[retry_rec("docs", state="exhausted", reason="failed")]))
+PY
+run gfailedpositive FS_HOOK_MESSAGE=m003
+expect "no seat objects: a failed seat alone is the operator's, keep waiting" 1 "h" "@docs (silent)"
+
+# A message To the failed seat after its failed run's trigger owes it a
+# wake the status may not list (a fetch-miss defer is in none of runs[],
+# retries[] or held[]), so the seat may still reply. A Cc wakes a seat
+# only by fleet config, so it does not count.
+gen gfailedowed <<'PY'
+e = export([root(), msg(2, "@operator", "Please review v1.", to=["@docs"]),
+            reviewed(3, "@core"), msg(4, "@tests", "Changes-requested: the loop leaks.",
+                                      sha=A, ver=1)])
+r = run_rec("docs", "r-docs", sha=B, trigger="m001")
+r.update(outcome="failed")
+write(D, e, status(runs=[r], retries=[retry_rec("docs", state="exhausted", reason="failed")]))
+PY
+run gfailedowed FS_HOOK_MESSAGE=m004
+expect "a message To the failed seat since its run's trigger: its wake is owed, keep waiting" 1 "h"
+
+gen gfailedcc <<'PY'
+e = export([root(), msg(2, "@operator", "FYI.", to=["@operator"], cc=["@docs"]),
+            reviewed(3, "@core"), msg(4, "@tests", "Changes-requested: the loop leaks.",
+                                      sha=A, ver=1)])
+r = run_rec("docs", "r-docs", sha=B, trigger="m001")
+r.update(outcome="failed")
+write(D, e, status(runs=[r], retries=[retry_rec("docs", state="exhausted", reason="failed")]))
+PY
+run gfailedcc FS_HOOK_MESSAGE=m004
+expect "only a Cc to the failed seat since its run's trigger: still failed for good" 0 "g" \
+    "@docs (wake failed for good, run r-docs)"
+
 printf '\n== escalate: the effective roster ==\n'
 gen esc <<'PY'
 # The root's panel is core/tests/docs; the human's push escalated in

@@ -3226,6 +3226,135 @@ run_case un4
 # addresses it.
 reason_lacks "(un4) a later mail to the seat clears it" "@security: owed a verdict on v2"
 
+printf '\n== a seat whose wake failed for good ==\n'
+# Shared shape (the shape of a real stuck panel): v1 converged at A; the
+# author's full re-roll v2 at B (seq 10) owes every seat. @core and @tests
+# reply on v2; @docs' wake on it crashed on every attempt and spent its
+# retries (run r-docs, trigger m010). The human then pushes H as a recheck
+# of @tests only (seq 20), the author posts v3 To @tests (seq 21), and
+# @tests signs off (seq 22). @docs has nothing to carry onto v3 and nothing
+# woke it again; the author's gate deferred, and the postmaster flagged the
+# thread naming the author.
+cat >> "$work/fx.py" <<'FX8'
+FAILED_FLAG = {"reason": "wake deferred: @pr-author refused at m022 and nothing woke it",
+               "events": None}
+
+def failed_thread(extra=(), root_body=ROOT_BODY):
+    e = [root(body=root_body)] + panel_positive()
+    e += [cover(10, B, 2, "Re-roll.\n\nFrozen-Head: " + F),
+          msg(11, "@core", "Reviewed-by: C", sha=B, ver=2),
+          msg(12, "@tests", "Reviewed-by: T", sha=B, ver=2),
+          upstream(20, H, mode="recheck", extra=[["X-Lkml-Recheck-Seats", "tests"]]),
+          cover(21, H, 3, "Integration.\n\nFrozen-Head: " + H),
+          msg(22, "@tests", "Reviewed-by: T", sha=H, ver=3)]
+    return export(e + list(extra))
+
+def failed_run(trigger="m010", outcome="failed", state="harvested", rid="r-docs"):
+    return wake(rid, "docs", trigger, sha=B, ver=2, state=state, outcome=outcome)
+
+def spent(agent="docs", state="exhausted", reason="failed"):
+    return {"agent": agent, "state": state, "attempt": 2, "due_s": 0, "reason": reason}
+FX8
+FG_REASON="@docs has no verdict on v3: its wake failed on v2 and no version has woken it since"
+
+gen fg1 <<'PY'
+write(D, failed_thread(), status(sha=H, ver=3, flag=FAILED_FLAG,
+                                 runs=[failed_run()], retries=[spent()]))
+PY
+run_case fg1
+# Hand-worked: @docs is stale (its last verdict is on v1), owes v3, and
+# the postmaster gave up on it at v2; nothing after m010 addresses it.
+check "(fg1) flagged: NEEDS-OPERATOR" "NEEDS-OPERATOR" "$(jr .status)"
+check "(fg1) @docs is stale" "stale" "$(seat @docs state)"
+check "(fg1) the first reason names the stuck seat, not the deferred author" \
+    "$FG_REASON" "$(jr '.reasons[0]')"
+reason_has "(fg1) the flag is still reported" "wake deferred: @pr-author"
+
+gen fg2 <<'PY'
+write(D, failed_thread(), status(sha=H, ver=3, runs=[failed_run()], retries=[spent()]))
+PY
+run_case fg2
+check "(fg2) unflagged and quiescent: STALLED, the stuck seat first" \
+    "STALLED|$FG_REASON" "$(jr '.status + "|" + .reasons[0]')"
+
+gen fg3 <<'PY'
+write(D, failed_thread([msg(30, "@operator", "Please review v3.", to=["@docs"])]),
+      status(sha=H, ver=3, runs=[failed_run()], retries=[spent()]))
+PY
+run_case fg3
+check "(fg3) addressed since, not run since" \
+    "@docs has no verdict on v3: its wake failed on v2, and it has not run since m030 addressed it" \
+    "$(jr '.reasons[0]')"
+
+gen fg4 <<'PY'
+write(D, failed_thread(), status(sha=H, ver=3, runs=[failed_run(trigger="m999")],
+                                 retries=[spent(reason=None)]))
+PY
+run_case fg4
+check "(fg4) the trigger is not on the thread (an absent reason reads failed)" \
+    "@docs has no verdict on v3: its wake failed for good on v2, its retries spent" \
+    "$(jr '.reasons[0]')"
+
+gen fg5 <<'PY'
+write(D, failed_thread(), status(sha=H, ver=3, runs=[failed_run()], seat_notes=[
+    {"agent": "docs", "reason": "retry-exhausted", "at": "2026-03-02T10:20:00Z",
+     "run_id": "r-docs"}]))
+PY
+run_case fg5
+check "(fg5) a seat note saying its retries were spent" "$FG_REASON" "$(jr '.reasons[0]')"
+
+gen fg6 <<'PY'
+write(D, failed_thread(), status(sha=H, ver=3, retries=[spent("@docs")]))
+PY
+run_case fg6
+check "(fg6) a spent retry with no run recorded" \
+    "@docs has no verdict on v3: its wake failed for good, its retries spent" "$(jr '.reasons[0]')"
+
+gen fg7 <<'PY'
+write(D, failed_thread(), status(sha=H, ver=3, runs=[failed_run(), wake(
+    "r-docs-2", "docs", "m030", sha=H, ver=3, state="live")], retries=[spent()]))
+PY
+run_case fg7
+reason_lacks "(fg7) a live run may still reply" "its wake failed"
+
+gen fg8 <<'PY'
+later = wake("r-docs-2", "docs", "m011", sha=B, ver=2, replies=1, reply_files=1)
+later["harvested_at"] = "2026-03-02T10:30:00Z"
+write(D, failed_thread(), status(sha=H, ver=3, runs=[failed_run(), later], retries=[spent()]))
+PY
+run_case fg8
+reason_lacks "(fg8) the seat ran clean since: the spent record is history" "its wake failed"
+
+gen fg9 <<'PY'
+write(D, failed_thread(), status(sha=H, ver=3, runs=[failed_run()], retries=[spent()],
+                                 held=[{"agent": "docs", "trigger": "m030", "age_s": 5}]))
+PY
+run_case fg9
+reason_lacks "(fg9) a held wake will run the seat" "its wake failed"
+
+gen fg10 <<'PY'
+write(D, failed_thread(), status(sha=H, ver=3, runs=[failed_run()], retries=[
+    spent(state="pending"), spent("core")], seat_notes=[
+    {"agent": "docs", "reason": "wake-exit", "at": "2026-03-02T10:20:00Z", "run_id": "r-docs"}]))
+PY
+run_case fg10
+reason_lacks "(fg10) a pending retry, another seat's record, another note" "its wake failed"
+
+gen fg11 <<'PY'
+e = failed_thread([msg(23, "@docs", "Reviewed-by: D", sha=H, ver=3)])
+write(D, e, status(sha=H, ver=3, runs=[failed_run()], retries=[spent()]))
+PY
+run_case fg11
+reason_lacks "(fg11) the seat answered the current version since" "its wake failed"
+
+gen fg12 <<'PY'
+write(D, failed_thread(root_body=ROOT_BODY + "\nAdvisory: @docs"),
+      status(sha=H, ver=3, runs=[failed_run()], retries=[spent()]))
+PY
+run_case fg12
+reason_lacks "(fg12) an advisory seat's failed wake is no reason" "its wake failed"
+contains "(fg12) it is an advisory note" "$(j .advisory_notes)" "$FG_REASON"
+
 printf '\n== Overrule: a ruling on a held block ==\n'
 # Shared shape (the PR 2409 sidebar): v1 is the human's head A; @tests
 # blocks at m003, the author rebuts it in a sidebar at m005, @tests holds

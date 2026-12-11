@@ -162,9 +162,12 @@ panel.
    cannot overrule its own verdict. When vN answers a
    push mail with `X-Lkml-Push-Mode: recheck`, a seat that mail's
    `X-Lkml-Recheck-Seats` did not list is judged on its own reply on vN when it
-   has one, else on its latest verdict on an
-   earlier version, carried forward. A blocking verdict carries as blocking.
-   A seat with no earlier verdict at all still owes one.
+   has one, else on the verdict it held on the version posted before vN (its
+   own reply there, or what carried onto it by this same rule), carried
+   forward. A blocking verdict carries as blocking. A seat that never
+   answered a version that owed it a fresh verdict has nothing to carry past
+   that version, however old its last verdict is, and a seat with nothing to
+   carry still owes one: it has cast no non-blocking verdict.
    If the root carries `Suite:`, a seat on its `Suite-Seats:` line is
    non-blocking only if its latest verdict on vN is positive AND that same
    reply carries `Suite-Run: <N> passed, 0 failed` with N ≥ 1. Otherwise

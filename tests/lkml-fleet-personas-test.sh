@@ -997,10 +997,42 @@ has "$pra" 'A push never aborts a round.' \
     "pr-author.md never lets a push abort a round"
 has_flat "$pra" 'a seat your handoff lists under "Seats whose wake failed for good" owes no reply on N' \
     "pr-author.md integrates a push without a seat whose wake failed for good"
-has_flat "$pra" 'That list never counts as a reply anywhere else' \
+has_flat "$pra" 'Outside this test and step 4'"'"'s one exception, that list never counts as a reply' \
     "pr-author.md still waits for every seat before convergence"
+# The wake gate's rule g wakes the author when a seat objects and every seat
+# still waited on ran silent or failed for good. Step 4 used to end that
+# wake too, so the block went unanswered and nothing woke the failed seat.
+has_flat "$pra" 'when every owed seat with no reply on N is listed in your handoff under "Seats whose wake failed for good", and some seat'"'"'s reply on N blocks or asks a Question, do not end the wake' \
+    "pr-author.md answers a block past a seat whose wake failed for good"
+has_flat "$pra" 'count each listed seat as blocking, so you never ask the Secretary for a verdict past it' \
+    "pr-author.md never asks the Secretary past a failed seat"
+has_flat "$pra" 'A re-roll goes `To:` the whole roster, which wakes the listed seats again' \
+    "pr-author.md says the re-roll wakes the failed seat again"
 has_flat "$pra" 'which seats had no reply on vN because their wake failed' \
     "pr-author.md names the failed seats in the cover"
+# A recheck version wakes only the seats it lists. A seat with no verdict to
+# carry (its wake failed for good on a full version) was never woken again,
+# and convergence waited on it for ever. The recheck cover must reach it.
+has_flat "$pra" 'Post the integration cover `To:` those seats, and also `To:` every other Panel seat that has nothing to carry onto N+1' \
+    "pr-author.md addresses a recheck cover to every seat with nothing to carry"
+has_flat "$pra" 'A seat your handoff lists under "Seats whose wake failed for good" is the usual case.' \
+    "pr-author.md names a seat whose wake failed for good as one with nothing to carry"
+has_flat "$pra" 'Name each seat you added in the cover and say why it has nothing to carry.' \
+    "pr-author.md says in the recheck cover which seats it added"
+has_flat "$pra" 'the union of their `X-Lkml-Recheck-Seats`, plus every seat with nothing to carry onto it' \
+    "pr-author.md adds seats with nothing to carry to coalesced rechecks too"
+has_flat "$pra" 'then the seats those pushes listed, together, and every seat that had nothing to carry onto N by step 6' \
+    "pr-author.md waits on a seat with nothing to carry in step 4"
+has_flat "$pra" 'A seat that never answered a version that owed it a fresh verdict has nothing to carry past that version, however old its last verdict is.' \
+    "pr-author.md carries no verdict past a version the seat never answered"
+if tr '\n' ' ' < "$pra" | sed 's/  */ /g' | grep -qF 'latest verdict on an earlier version carried forward'; then
+    no "pr-author.md drops the carry-any-earlier-verdict rule" "still present"
+else ok "pr-author.md drops the carry-any-earlier-verdict rule"; fi
+has_flat "$texts_dir/secretary.md" 'A seat that never answered a version that owed it a fresh verdict has nothing to carry past that version' \
+    "secretary.md carries no verdict past a version the seat never answered"
+if tr '\n' ' ' < "$texts_dir/secretary.md" | sed 's/  */ /g' | grep -qF 'else on its latest verdict on an earlier version, carried forward'; then
+    no "secretary.md drops the carry-any-earlier-verdict rule" "still present"
+else ok "secretary.md drops the carry-any-earlier-verdict rule"; fi
 has "$pra" 'the local branch `upstream`' \
     "pr-author.md names the upstream branch as the pushed head"
 has "$pra" 'so it existing does not mean the push is unanswered' \
@@ -1302,7 +1334,7 @@ else
 fi
 # shellcheck disable=SC2016  # literal backticks in the needles
 for needle in '`X-Lkml-Add-Seats`' '`X-Lkml-Recheck-Seats`' 'A blocking verdict carries as blocking' \
-              'earlier version, carried forward' 'its own reply on vN when it has one' \
+              'what carried onto it by this same rule), carried forward' 'its own reply on vN when it has one' \
               'or the one carried forward under step 2' 'or its carried one under step 2'; do
     has_flat "$sec" "$needle" "secretary.md pins: $needle"
 done
