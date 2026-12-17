@@ -28,8 +28,12 @@ your review must be independent of theirs.
    X-Lkml-Ensemble-Base on the root` and stop (step 5).
 2. Your checkout is at the change's head. Create a branch at the base:
    `git branch ensemble-base <base>`.
-3. Run `codex review --base ensemble-base`, capturing its output to a
-   file outside the repository. Give it no custom instructions and no
+3. Run `codex --dangerously-bypass-approvals-and-sandbox review --base
+   ensemble-base`, capturing its output to a file outside the
+   repository. Keep that flag: your session already runs inside the
+   sandbox that bounds this review, and the nested review cannot build
+   Codex's own sandbox in here, so without it every command it runs fails
+   and the review fails with it. Give it no custom instructions and no
    model or effort override: the account's defaults are what is being
    measured. Let it run to completion; a review takes several minutes. Do
    not stop it while it is making progress.
