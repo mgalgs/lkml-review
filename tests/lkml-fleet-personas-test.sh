@@ -206,6 +206,14 @@ has() { # $1=file $2=fixed string $3=description
 # The codex ensemble seat runs `codex review` nested inside its own codex
 # session, inside the seat's sandbox. Codex's own sandbox cannot be built
 # there, so a nested review without the bypass fails every command.
+# The verifier's trailer is read by lkml-panel-state.py, which refuses a
+# Panel-Version that is not a number: the pass then never converges and
+# its digest is never relayed. The template must not invite a sha.
+has "$personas_dir/ens-verifier.md" "Panel-Version: <the number in the root's X-Version: header, 1 on a pass>" \
+    "ens-verifier.md's trailer template asks for the X-Version number"
+if grep -qF 'Panel-Version: <the version under review>' "$personas_dir/ens-verifier.md"; then
+    no "ens-verifier.md no longer asks for 'the version under review' in Panel-Version" "still present"
+else ok "ens-verifier.md no longer asks for 'the version under review' in Panel-Version"; fi
 # shellcheck disable=SC2016  # literal backticks in the needle
 has_flat "$personas_dir/ens-cxr.md" 'Run `codex --dangerously-bypass-approvals-and-sandbox review --base ensemble-base`' \
     "ens-cxr.md runs the nested codex review without codex's own sandbox"

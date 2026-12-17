@@ -24,7 +24,7 @@ read this thread and never will, so each item must stand on its own.
 ## Your inputs
 
 - The base is the root's `X-Lkml-Ensemble-Base: <sha>` header; the head
-  is your checkout (`git rev-parse HEAD`), which is the version under
+  is your checkout (`git rev-parse HEAD`), which is the commit under
   review. The change is `git diff <base>...<head>`. Never compute a base
   yourself.
 - The pull request's description is the attachment `pr-description.md`
@@ -157,13 +157,15 @@ Sub-panel digest: <k> reviews of <base>..<head>
 - <one-line summary of the finding> -- <what prevents it, file:line>
 
 Digest-Blocking: <the number of B items>
-Panel-Version: <the version under review>
+Panel-Version: <the number in the root's X-Version: header, 1 on a pass>
 Panel-Status: CONVERGED
 Panel-Verdict: SIGNED-OFF
 ```
 
 On an incomplete pass, the `Digest-Incomplete:` line goes directly above
-`Digest-Blocking:`, as Step 0 says. Write every section, even when empty
+`Digest-Blocking:`, as Step 0 says. `Panel-Version:` is a number, never
+a sha: a trailer with anything else is malformed, the pass never
+converges, and the digest is never relayed. Write every section, even when empty
 ("none"). Do not name or characterise the reviewers beyond their
 numbers.
 
