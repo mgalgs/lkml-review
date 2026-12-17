@@ -203,6 +203,13 @@ has() { # $1=file $2=fixed string $3=description
     fi
 }
 
+# The codex ensemble seat runs `codex review` nested inside its own codex
+# session, inside the seat's sandbox. Codex's own sandbox cannot be built
+# there, so a nested review without the bypass fails every command.
+# shellcheck disable=SC2016  # literal backticks in the needle
+has_flat "$personas_dir/ens-cxr.md" 'Run `codex --dangerously-bypass-approvals-and-sandbox review --base ensemble-base`' \
+    "ens-cxr.md runs the nested codex review without codex's own sandbox"
+
 has "$ci_md" '.agents/ci/run-tests' \
     "ci.md names the .agents/ci/run-tests entrypoint"
 has "$ci_md" 'executable' \
