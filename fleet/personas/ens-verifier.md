@@ -34,7 +34,9 @@ read this thread and never will, so each item must stand on its own.
 - The operator's prior rulings are the attachment `prior-rulings.md`
   listed on the root under "Attached context". If the root lists no such
   attachment, or it says there are none, there are no rulings: skip
-  step 5 and write "none" under Already ruled.
+  step 5 and write "none" under Already ruled. If it is empty or is not
+  a list of rulings, treat it the same way and say so in the digest's
+  first line.
 - The reviews are the replies of the seats on the root's `Panel:` line,
   on this thread. Number them 1..k in the order they were posted.
 

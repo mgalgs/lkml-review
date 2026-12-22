@@ -229,6 +229,8 @@ has_flat "$personas_dir/ens-verifier.md" "When you are unsure whether a ruling c
 # a later head still fails; and an unusable attachment means no rulings.
 has_flat "$personas_dir/ens-verifier.md" 'A reason that expects this pull request to change ("the author fixes this in the next push", "v5 will handle it") covers nothing once a later head still has the failure: raise it as usual, name the ruling, and say the expected fix has not landed.' \
     "ens-verifier.md's step 5 lets a fix-expected ruling lapse on a later head"
+has_flat "$personas_dir/ens-verifier.md" "If it is empty or is not a list of rulings, treat it the same way and say so in the digest's first line." \
+    "ens-verifier.md treats an empty or unusable prior-rulings.md as no rulings"
 order="$(awk '/^## Dropped \(not defects\)$/{print "dropped"} /^## Already ruled$/{print "ruled"} /^Digest-Blocking: </{print "trailer"}' "$personas_dir/ens-verifier.md" | paste -sd' ')"
 if [[ "$order" == "dropped ruled trailer" ]]; then
     ok "ens-verifier.md's template puts Already ruled after Dropped, before the trailers"
