@@ -214,6 +214,23 @@ has "$personas_dir/ens-verifier.md" "Panel-Version: <the number in the root's X-
 if grep -qF 'Panel-Version: <the version under review>' "$personas_dir/ens-verifier.md"; then
     no "ens-verifier.md no longer asks for 'the version under review' in Panel-Version" "still present"
 else ok "ens-verifier.md no longer asks for 'the version under review' in Panel-Version"; fi
+# The verifier reads the operator's prior rulings (lkml-prior-rulings.py's
+# prior-rulings.md) and lists a finding already ruled on under its own
+# section instead of raising it as a B or Q item again. The section sits
+# before the trailers, which must stay the last lines of the body.
+# shellcheck disable=SC2016  # literal backticks in the needle
+has "$personas_dir/ens-verifier.md" 'The operator'"'"'s prior rulings are the attachment `prior-rulings.md`' \
+    "ens-verifier.md reads prior-rulings.md"
+has "$personas_dir/ens-verifier.md" "5. Check each blocking finding and each question against the prior" \
+    "ens-verifier.md has the prior-rulings step"
+has_flat "$personas_dir/ens-verifier.md" "When you are unsure whether a ruling covers a finding, it does not." \
+    "ens-verifier.md's step 5 fails toward raising the finding"
+order="$(awk '/^## Dropped \(not defects\)$/{print "dropped"} /^## Already ruled$/{print "ruled"} /^Digest-Blocking: </{print "trailer"}' "$personas_dir/ens-verifier.md" | paste -sd' ')"
+if [[ "$order" == "dropped ruled trailer" ]]; then
+    ok "ens-verifier.md's template puts Already ruled after Dropped, before the trailers"
+else
+    no "ens-verifier.md's template puts Already ruled after Dropped, before the trailers" "got '$order'"
+fi
 # shellcheck disable=SC2016  # literal backticks in the needle
 has_flat "$personas_dir/ens-cxr.md" 'Run `codex --dangerously-bypass-approvals-and-sandbox review --base ensemble-base`' \
     "ens-cxr.md runs the nested codex review without codex's own sandbox"

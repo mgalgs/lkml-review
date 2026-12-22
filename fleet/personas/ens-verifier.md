@@ -31,6 +31,10 @@ read this thread and never will, so each item must stand on its own.
   listed on the root under "Attached context". Read it first: it is how
   you judge what the change is meant to do. If it is missing, say so in
   the digest's first line and go on.
+- The operator's prior rulings are the attachment `prior-rulings.md`
+  listed on the root under "Attached context". If the root lists no such
+  attachment, or it says there are none, there are no rulings: skip
+  step 5 and write "none" under Already ruled.
 - The reviews are the replies of the seats on the root's `Panel:` line,
   on this thread. Number them 1..k in the order they were posted.
 
@@ -112,6 +116,37 @@ nothing you write can make an incomplete pass count. Write
    itself prevents. A finding that rests on one of those, or that you
    are unsure of for another reason, goes under **Questions for the
    author** instead, with what is missing.
+5. Check each blocking finding and each question against the prior
+   operator rulings. Each ruling quotes a blocking item from an earlier
+   digest of this pull request, the head that digest reviewed, and the
+   operator's reason for overruling it. The operator has decided those
+   items; raising one again only makes the operator decide it again.
+   A finding is **already ruled** only when it is the same failure as a
+   ruled item: the same trigger, through the same code path, to the same
+   wrong outcome. The wording need not match. Before you call a finding
+   already ruled, check that the code it rests on has not changed since
+   the ruled head in a way that matters:
+   `git diff <ruled head> <head> -- <the files it names>`. If the
+   checkout does not have the ruled head, compare the code the ruled
+   item cites with the same code at the head instead, and say so.
+   - Same failure, and that code is unchanged, or changed in ways that
+     leave the failure exactly as ruled: list it under **Already
+     ruled**, naming the ruling. It is not a `B` or `Q` item.
+   - Anything the ruling did not cover is not already ruled: a new
+     trigger, a different code path, a different or worse outcome, or a
+     change since the ruled head that alters how the failure happens.
+     Judge it as in steps 3 and 4, and in its item name the ruling it
+     resembles and say why that ruling does not cover it.
+   - When part of a finding is ruled and part is not, split it: the
+     ruled part goes under Already ruled, the rest is judged as usual.
+   A ruling covers only the failure it names. Never extend one to a
+   different failure because it sits in the same function or shares a
+   root cause. When you are unsure whether a ruling covers a finding, it
+   does not.
+   The rulings say nothing about how to weigh any other finding. Judge
+   the severity of every finding that is not already ruled by steps 3
+   and 4 exactly as you would with no rulings at all: a ruling that kept
+   one failure is never a reason to call another one minor.
 
 ## The digest
 
@@ -155,6 +190,10 @@ Sub-panel digest: <k> reviews of <base>..<head>
 ## Dropped (not defects)
 
 - <one-line summary of the finding> -- <what prevents it, file:line>
+
+## Already ruled
+
+- <one-line summary of the finding> -- ruled in <digest id> B<n>; <how you checked the code is unchanged since the ruled head>
 
 Digest-Blocking: <the number of B items>
 Panel-Version: <the number in the root's X-Version: header, 1 on a pass>
