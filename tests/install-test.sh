@@ -182,8 +182,8 @@ printf '\n== drift: a file in scripts/ that is in neither list ==\n'
 # A throwaway copy of the checkout, so the real repo is never written.
 tmp_repo="$work/drift-unlisted"; mkdir -p -- "$tmp_repo"
 cp -- "$install" "$tmp_repo/install.sh"
-cp -r -- "$repo_dir/scripts" "$tmp_repo/scripts"
-cp -r -- "$repo_dir/skills" "$tmp_repo/skills"
+cp -R -- "$repo_dir/scripts" "$tmp_repo/scripts"
+cp -R -- "$repo_dir/skills" "$tmp_repo/skills"
 chmod +x -- "$tmp_repo/install.sh"
 printf '#!/usr/bin/env bash\ntrue\n' > "$tmp_repo/scripts/lkml-newtool.sh"
 home2="$work/home-drift1"; mkdir -p -- "$home2"
@@ -200,8 +200,8 @@ fi
 printf '\n== drift: a listed name that does not exist ==\n'
 tmp_repo2="$work/drift-missing"; mkdir -p -- "$tmp_repo2"
 cp -- "$install" "$tmp_repo2/install.sh"
-cp -r -- "$repo_dir/scripts" "$tmp_repo2/scripts"
-cp -r -- "$repo_dir/skills" "$tmp_repo2/skills"
+cp -R -- "$repo_dir/scripts" "$tmp_repo2/scripts"
+cp -R -- "$repo_dir/skills" "$tmp_repo2/skills"
 chmod +x -- "$tmp_repo2/install.sh"
 rm -f -- "$tmp_repo2/scripts/lkml-status.sh"
 home3="$work/home-drift2"; mkdir -p -- "$home3"
