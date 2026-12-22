@@ -225,6 +225,10 @@ has "$personas_dir/ens-verifier.md" "5. Check each blocking finding and each que
     "ens-verifier.md has the prior-rulings step"
 has_flat "$personas_dir/ens-verifier.md" "When you are unsure whether a ruling covers a finding, it does not." \
     "ens-verifier.md's step 5 fails toward raising the finding"
+# A ruling whose reason expects a later push to fix it covers nothing once
+# a later head still fails; and an unusable attachment means no rulings.
+has_flat "$personas_dir/ens-verifier.md" 'A reason that expects this pull request to change ("the author fixes this in the next push", "v5 will handle it") covers nothing once a later head still has the failure: raise it as usual, name the ruling, and say the expected fix has not landed.' \
+    "ens-verifier.md's step 5 lets a fix-expected ruling lapse on a later head"
 order="$(awk '/^## Dropped \(not defects\)$/{print "dropped"} /^## Already ruled$/{print "ruled"} /^Digest-Blocking: </{print "trailer"}' "$personas_dir/ens-verifier.md" | paste -sd' ')"
 if [[ "$order" == "dropped ruled trailer" ]]; then
     ok "ens-verifier.md's template puts Already ruled after Dropped, before the trailers"

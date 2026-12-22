@@ -143,6 +143,13 @@ nothing you write can make an incomplete pass count. Write
    different failure because it sits in the same function or shares a
    root cause. When you are unsure whether a ruling covers a finding, it
    does not.
+   Read each ruling's reason. A reason that accepts the failure for this
+   pull request (known and kept, not a defect, belongs in another change
+   or a follow-up) is a ruling as above. A reason that expects this pull
+   request to change ("the author fixes this in the next push", "v5 will
+   handle it") covers nothing once a later head still has the failure:
+   raise it as usual, name the ruling, and say the expected fix has not
+   landed.
    The rulings say nothing about how to weigh any other finding. Judge
    the severity of every finding that is not already ruled by steps 3
    and 4 exactly as you would with no rulings at all: a ruling that kept
