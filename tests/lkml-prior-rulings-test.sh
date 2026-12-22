@@ -185,11 +185,12 @@ run_case() {
 # relayed id or its X-Lkml-Digest-Of); the gate names the relayed id, so
 # a written id stands for every digest it names.
 same_pairs() {
-    local d="$work/case-$1" got
+    local d="$work/case-$1" got rc
     "$ps" --export-file "$d/export.json" --status-file "$d/status.json" \
         --now 2026-03-02T10:59:00Z > "$d/state.json" 2>/dev/null
-    if ! "$pr" --export-file "$d/export.json" > "$d/rulings.md" 2>/dev/null; then
-        echo "renderer exited $?"; return
+    "$pr" --export-file "$d/export.json" > "$d/rulings.md" 2>/dev/null; rc=$?
+    if [[ $rc -ne 0 ]]; then
+        echo "renderer exited $rc"; return
     fi
     got="$(python3 - "$d/state.json" "$d/rulings.md" <<'PY'
 import json, re, sys

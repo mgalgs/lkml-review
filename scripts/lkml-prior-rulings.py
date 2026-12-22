@@ -26,12 +26,17 @@ the same export: @operator's unquoted `Digest-Overrule: <digest id> B<n>
 -- <reason>` lines (whoever typed them), matched to a relayed ensemble
 digest by its message id or its X-Lkml-Digest-Of, whose B item exists,
 on a child thread an @ensemble-opener marker names -- on every head, not
-just the current one. That is not a copy of the gate's rules: this script
-loads its sibling lkml-panel-state.py and calls the gate's own message
-normalisation, marker, digest and overrule matching
-(ensemble_digest_rulings). An overrule the gate ignored decided nothing,
-and a list that drifted from the gate would suppress findings nobody
-ruled on.
+just the current one. The matching itself is the gate's: this script
+loads its sibling lkml-panel-state.py and calls its message
+normalisation and its digest and overrule matching
+(ensemble_digest_rulings). The matching's inputs -- the opt-in, the
+roster, the tier, the panel and the markers -- it re-derives by calling
+the same lkml-panel-state.py helpers build_state calls, in the same
+way; that preamble is repeated here, not shared. The suite's
+pair-equality tests (every fixture's pairs against the gate's
+ensemble.overruled) are what keep it in step with build_state. An
+overrule the gate ignored decided nothing, and a list that drifted from
+the gate would suppress findings nobody ruled on.
 
 An overrule line that closes nothing -- it names no ensemble digest, or a
 B the digest lacks, or a B an earlier line already closed -- is left out
