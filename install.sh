@@ -78,6 +78,7 @@ PORCELAIN=(
 )
 
 PLUMBING=(
+    lkml-prior-rulings.py
     lkml-seats-parse.py
     lkml-seats-resolve
     lkml-series-check-py.py

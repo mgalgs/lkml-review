@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""lkml-prior-rulings.py — the operator's prior rulings on a pull
+request's ensemble digests, as the markdown file an ensemble verifier reads.
+
+Usage: lkml-prior-rulings.py --export-file <f>
+       lkml-prior-rulings.py -h|--help
+
+<f> is a main thread's `fork-sandbox mail export <thread> --json` (the
+document lkml-panel-state.py --export-file reads; '-' is stdin). The
+output, on stdout, is prior-rulings.md: every blocking item @operator has
+overruled on that thread's ensemble digests, each with the overrule line,
+the head its digest reviewed and the item's full text quoted. The
+ensemble opener runs this when it opens a pass and attaches the output to
+the pass's child root; fleet/personas/ens-verifier.md (step 5) lists a
+finding the operator already ruled on under "Already ruled" instead of
+raising it again.
+
+Why this exists: each ensemble pass is a fresh set of reviewers. Without
+the rulings, the next pass raises an overruled finding again, its digest
+blocks the panel again, and the operator overrules it again -- for as
+many passes as the finding keeps being found.
+
+A ruling is exactly what the gate honours. The (digest, B<n>) pairs
+printed are the ones lkml-panel-state.py puts in ensemble.overruled for
+the same export: @operator's unquoted `Digest-Overrule: <digest id> B<n>
+-- <reason>` lines (whoever typed them), matched to a relayed ensemble
+digest by its message id or its X-Lkml-Digest-Of, whose B item exists,
+on a child thread an @ensemble-opener marker names -- on every head, not
+just the current one. That is not a copy of the gate's rules: this script
+loads its sibling lkml-panel-state.py and calls the gate's own message
+normalisation, marker, digest and overrule matching
+(ensemble_digest_rulings). An overrule the gate ignored decided nothing,
+and a list that drifted from the gate would suppress findings nobody
+ruled on.
+
+An overrule line that closes nothing -- it names no ensemble digest, or a
+B the digest lacks, or a B an earlier line already closed -- is left out
+of the file, with a one-line note on stderr. So is the note for an
+unreadable message in the export (the gate skips it too).
+
+Output, rulings in thread order of the overrule message, then line order
+within it:
+
+    # Prior operator rulings
+
+    @operator overruled these blocking items from earlier ensemble ...
+
+    ## Ruling 1: digest <first 8 chars of the id as written> B<n> (reviewed head <sha>)
+
+    Digest-Overrule: <digest id as written> B<n> -- <reason>
+
+    > ### B<n>. <summary>
+    > - Where: ...
+
+The quote is the item's text in the first digest the line closes it on:
+from its `### B<n>.` heading up to the next `### ` or `## ` heading (or a
+Digest-Blocking:/Digest-Incomplete: trailer), trailing blank lines
+dropped. The reviewed head is that digest's X-Review-Target sha, else the
+<head> on its first line `Sub-panel digest: <k> reviews of
+<base>..<head>`, else `unknown`. With no rulings the file says "None: ..."
+-- which is printed only after the export was read and judged.
+
+Exit 0 when the file was printed; 1 when the export is unreadable or
+malformed ("Error: <file>: ..." on stderr, nothing on stdout); 2 on a
+usage error. Python 3 stdlib only; writes nothing anywhere.
+"""
+
+import importlib.util
+import os
+import re
+import sys
+
+USAGE = """\
+Usage: lkml-prior-rulings.py --export-file <f>
+       lkml-prior-rulings.py -h|--help"""
+
+TITLE = "# Prior operator rulings"
+INTRO = ("@operator overruled these blocking items from earlier ensemble "
+         "digests of this pull request. Each item was judged against the "
+         "head its digest reviewed, named below.")
+NONE = ("None: @operator has overruled no blocking item on this pull "
+        "request's ensemble digests.")
+DIGEST_TITLE_RE = re.compile(
+    r"Sub-panel digest:[ \t]+\S+[ \t]+reviews?[ \t]+of[ \t]+(\S+)\.\.(\S+)")
+
+
+def load_panel_state():
+    """The sibling lkml-panel-state.py, as a module."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    path = os.path.join(here, "lkml-panel-state.py")
+    spec = importlib.util.spec_from_file_location("lkml_panel_state", path)
+    if spec is None or not os.path.isfile(path):
+        raise SystemExit(f"Error: cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def reviewed_head(ps, m):
+    """The head a digest reviewed: its X-Review-Target sha, else the head
+    on its `Sub-panel digest:` first line, else 'unknown'."""
+    if m["sha"]:
+        return m["sha"]
+    for ln in m["body"].split("\n"):
+        if ln.strip(ps.SPACE) == "":
+            continue
+        mt = DIGEST_TITLE_RE.match(ln.strip(ps.SPACE))
+        if mt and ps.HEX_SHA_RE.match(mt.group(2)):
+            return mt.group(2).lower()
+        break
+    return "unknown"
+
+
+def item_text(ps, body, bid):
+    """B item `bid`'s lines in a digest body: its unquoted heading (the
+    gate's DIGEST_ITEM_RE) up to the next heading or trailer."""
+    lines = body.split("\n")
+    out = None
+    for ln in lines:
+        bare = ln.strip(ps.SPACE)
+        if out is None:
+            mt = (None if ps.QUOTED_RE.match(ln)
+                  else ps.DIGEST_ITEM_RE.fullmatch(bare))
+            if mt and ps.item_key(mt.group(1), mt.group(2)) == bid:
+                out = [ln.rstrip("\r")]
+            continue
+        if (bare.startswith("### ") or bare.startswith("## ")
+                or ps.DIGEST_ITEM_RE.fullmatch(bare)
+                or bare.startswith(ps.DIGEST_BLOCKING_PREFIX)
+                or bare.startswith(ps.DIGEST_INCOMPLETE_PREFIX)):
+            break
+        out.append(ln.rstrip("\r"))
+    out = out or []
+    while out and out[-1].strip(ps.SPACE) == "":
+        out.pop()
+    return out
+
+
+def rulings_of(ps, export, notes):
+    """An export -> [(overrule, digest message)], the gate's rulings in
+    overrule-line order. Raises ps.InputError on a malformed export."""
+    if not isinstance(export, dict) or not isinstance(export.get("thread"), str) \
+            or not isinstance(export.get("messages"), list):
+        raise ps.InputError("mail export is not a thread object "
+                            "(want 'thread' and 'messages')")
+    msgs = sorted((ps.normalize_message(r) for r in export["messages"]),
+                  key=lambda m: m["seq"])
+    if not msgs:
+        raise ps.InputError("the thread has no messages")
+    root = msgs[0]
+    if not root["ok"]:
+        raise ps.InputError("the thread root is unreadable")
+    bad = [str(m["seq"]) for m in msgs if not m["ok"]]
+    if bad:
+        notes.append(f"{len(bad)} unreadable message(s) in the export "
+                     f"(seq {', '.join(bad)}); the gate skips them too")
+    # The panel a digest must not come from, as the gate computes it.
+    roster, _ = ps.parse_roster(root)
+    tier, _ = ps.parse_tier(root)
+    _, panel, _, _ = ps.parse_pushes(msgs, roster["panel"], tier)
+    markers, _ = ps.parse_ensemble_markers(msgs)
+    by_child = {mk["child"]: mk for mk in markers}
+    overrules, matched = ps.ensemble_digest_rulings(msgs, roster, panel,
+                                                    by_child)
+    out = []
+    for i, o in enumerate(overrules):
+        line = f"Digest-Overrule: {o['target']} {o['id']}"
+        closes = [m for m, _, _, _, ruled in matched
+                  if ruled.get(o["id"]) == i]
+        if closes:
+            out.append((o, closes[0]))
+            continue
+        named = [(m, parsed[0], ruled) for m, _, of, parsed, ruled in matched
+                 if o["target"] in (m["id"], of)]
+        if not named:
+            why = "names no relayed ensemble digest"
+        elif not any(o["id"] in blocking for _, blocking, _ in named):
+            why = f"the digest has no {o['id']}"
+        else:
+            why = f"an earlier line already overruled {o['id']} there"
+        notes.append(f"skipped {line} (message {o['message_id']}): {why}")
+    return out
+
+
+def render(ps, rulings):
+    if not rulings:
+        return f"{TITLE}\n\n{NONE}\n"
+    parts = [TITLE, INTRO]
+    for n, (o, m) in enumerate(rulings, 1):
+        quoted = "\n".join("> " + ln if ln.strip(ps.SPACE) else ">"
+                           for ln in item_text(ps, m["body"], o["id"]))
+        parts.append(f"## Ruling {n}: digest {o['target'][:8]} {o['id']} "
+                     f"(reviewed head {reviewed_head(ps, m)})")
+        parts.append(f"Digest-Overrule: {o['target']} {o['id']} -- "
+                     f"{o['reason']}")
+        parts.append(quoted)
+    return "\n\n".join(parts) + "\n"
+
+
+def parse_args(argv):
+    export, i = None, 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            return None
+        if a == "--export-file":
+            if i + 1 >= len(argv):
+                raise ValueError("--export-file requires a file")
+            export = argv[i + 1]
+            i += 1
+        elif a.startswith("--export-file="):
+            export = a[len("--export-file="):]
+        else:
+            raise ValueError(f"unknown argument '{a}'")
+        i += 1
+    if not export:
+        raise ValueError("--export-file is required")
+    return export
+
+
+def main(argv):
+    try:
+        export_file = parse_args(argv)
+    except ValueError as e:
+        sys.stderr.write(f"Error: {e}\n{USAGE}\n")
+        return 2
+    if export_file is None:
+        sys.stdout.write(__doc__)
+        return 0
+    ps = load_panel_state()
+    notes = []
+    try:
+        export = ps.read_json(export_file, "mail export")
+        rulings = rulings_of(ps, export, notes)
+    except ps.InputError as e:
+        msg = " ".join(str(e).split())
+        sys.stderr.write(f"Error: {export_file}: {msg}\n")
+        return 1
+    for note in notes:
+        sys.stderr.write(f"lkml-prior-rulings: {note}\n")
+    sys.stdout.write(render(ps, rulings))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
