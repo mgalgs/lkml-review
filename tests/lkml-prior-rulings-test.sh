@@ -33,6 +33,8 @@
 #     while the mail store's `error` placeholder is only noted;
 #   - a root without X-Lkml-Ensemble: the gate judges no pass, so None;
 #   - the renderer's own exit status is checked on every run;
+#   - run through a symlink in a directory of its own (as installed on
+#     PATH), it still loads lkml-panel-state.py beside its real path;
 #   - a digest written with the ens-verifier template's "Already ruled"
 #     section keeps its B/Q ids and Digest-Blocking count in the gate.
 
@@ -353,6 +355,12 @@ EOF
 check "(sub) the item is quoted whole, up to the tab-separated ## heading" \
     "$expected" "$(sed -n '/^> ### B1\./,$p' <<<"$OUT")"
 check "(sub) the printed pairs are the gate's" "same 1" "$(same_pairs sub)"
+
+printf '\n== run through a symlink elsewhere ==\n'
+mkdir -p -- "$work/bin"; ln -s -- "$pr" "$work/bin/lkml-prior-rulings.py"
+out="$("$work/bin/lkml-prior-rulings.py" --export-file "$work/case-two/export.json" 2>"$work/err")"; rc=$?
+check "(symlink) exits 0, no stderr" "0 " "$rc $(cat "$work/err")"
+check "(symlink) prints the same file as the checkout copy" "$("$pr" --export-file "$work/case-two/export.json" 2>/dev/null)" "$out"
 
 printf '\n== malformed exports fail loudly ==\n'
 d="$work/case-bad"; mkdir -p "$d"

@@ -95,6 +95,7 @@ PORCELAIN=(
     lkml-gap-monitor.py
     lkml-mailbox.sh
     lkml-panel-state.py
+    lkml-prior-rulings.py
     lkml-render.py
     lkml-replay.sh
     lkml-revise.sh
@@ -106,7 +107,6 @@ PORCELAIN=(
     lkml-wake-gate-install.sh
 )
 PLUMBING=(
-    lkml-prior-rulings.py
     lkml-seats-parse.py
     lkml-seats-resolve
     lkml-series-check-py.py
@@ -163,6 +163,15 @@ for name in "${PLUMBING[@]}"; do
         ok "plumbing NOT linked: $name"
     fi
 done
+
+# lkml-prior-rulings.py loads its sibling lkml-panel-state.py through
+# realpath(__file__); the installed link must still find it. A malformed
+# export is reported by the loaded gate's reader, so the message proves
+# the load worked.
+out="$(printf '{"thread": 1, "messages": []}' \
+    | "$home_dir/.claude/scripts/lkml-prior-rulings.py" --export-file - 2>&1)"; rc=$?
+check "installed lkml-prior-rulings.py loads its sibling" \
+    "1 Error: -: mail export is not a thread object (want 'thread' and 'messages')" "$rc $out"
 
 printf '\n== install: the skill lands in all three farms ==\n'
 for farm in "${FARMS[@]}"; do

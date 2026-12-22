@@ -856,10 +856,9 @@ overruled item again, its digest blocks again, and the operator overrules
 it again, for as many passes as the finding keeps turning up. So the
 opener runs, when it opens a pass,
 
-    scripts/lkml-prior-rulings.py --export-file <the parent's mail export>
+    lkml-prior-rulings.py --export-file <the parent's mail export>
 
-(plumbing: run it from the checkout, it is not installed on PATH) and
-attaches its stdout to the child root as `prior-rulings.md`. The file
+and attaches its stdout to the child root as `prior-rulings.md`. The file
 lists every ruling: the overrule line, the head its digest reviewed (the
 digest's `X-Review-Target`, else the sha of the `@ensemble-opener` marker
 that names the digest's child thread, else the head on its `Sub-panel
