@@ -36,7 +36,10 @@ ruled on.
 An overrule line that closes nothing -- it names no ensemble digest, or a
 B the digest lacks, or a B an earlier line already closed -- is left out
 of the file, with a one-line note on stderr. So is the note for an
-unreadable message in the export (the gate skips it too).
+unreadable message in the export (the gate skips it too). On a thread
+the gate does not run an ensemble pass on -- a sub-panel, or a root
+without X-Lkml-Ensemble -- the gate honours no overrule, so the file
+says "None" and stderr says why.
 
 Output, rulings in thread order of the overrule message, then line order
 within it:
@@ -61,7 +64,9 @@ dropped. The reviewed head is that digest's X-Review-Target sha, else the
 -- which is printed only after the export was read and judged.
 
 Exit 0 when the file was printed; 1 when the export is unreadable or
-malformed ("Error: <file>: ..." on stderr, nothing on stdout); 2 on a
+malformed -- including a message record that is neither a readable
+message nor the mail store's `error` placeholder ("Error: <file>: ..."
+on stderr, nothing on stdout); 2 on a
 usage error. Python 3 stdlib only; writes nothing anywhere.
 """
 
@@ -144,8 +149,19 @@ def rulings_of(ps, export, notes):
             or not isinstance(export.get("messages"), list):
         raise ps.InputError("mail export is not a thread object "
                             "(want 'thread' and 'messages')")
-    msgs = sorted((ps.normalize_message(r) for r in export["messages"]),
-                  key=lambda m: m["seq"])
+    pairs = [(r, ps.normalize_message(r)) for r in export["messages"]]
+    msgs = sorted((m for _, m in pairs), key=lambda m: m["seq"])
+    # The mail store marks a message it could not read with an `error`
+    # placeholder; that is an unreadable message, noted below. A record
+    # without one that still lacks what a message needs is a malformed
+    # export, and a ruling it held would vanish into a "None" file.
+    broken = sorted(m["seq"] for r, m in pairs
+                    if not m["ok"] and "error" not in r)
+    if broken:
+        raise ps.InputError(
+            "malformed message record(s) (seq "
+            + ", ".join(map(str, broken))
+            + "): want string 'from' and 'body' and a 'headers' list")
     if not msgs:
         raise ps.InputError("the thread has no messages")
     root = msgs[0]
@@ -155,6 +171,15 @@ def rulings_of(ps, export, notes):
     if bad:
         notes.append(f"{len(bad)} unreadable message(s) in the export "
                      f"(seq {', '.join(bad)}); the gate skips them too")
+    # The gate judges an ensemble pass, and so honours an overrule, only
+    # on a main thread whose root opts in; elsewhere it rules on nothing.
+    child, _, _ = ps.parse_parent_thread(root)
+    required, _ = ps.parse_ensemble_opt_in(root, child)
+    if not required:
+        notes.append("the thread is not an ensemble-gated main thread "
+                     f"(no {ps.ENSEMBLE_HEADER} on a main-thread root); "
+                     "the gate honours no overrule here")
+        return []
     # The panel a digest must not come from, as the gate computes it.
     roster, _ = ps.parse_roster(root)
     tier, _ = ps.parse_tier(root)

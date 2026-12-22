@@ -24,7 +24,10 @@
 #   - the reviewed head: X-Review-Target, else the `Sub-panel digest:`
 #     line, else `unknown`; rulings on an older head count too;
 #   - a malformed or unreadable export fails non-zero, naming the file,
-#     with nothing on stdout;
+#     with nothing on stdout -- a message record with headers: null too,
+#     while the mail store's `error` placeholder is only noted;
+#   - a root without X-Lkml-Ensemble: the gate judges no pass, so None;
+#   - the renderer's own exit status is checked on every run;
 #   - a digest written with the ens-verifier template's "Already ruled"
 #     section keeps its B/Q ids and Digest-Blocking count in the gate.
 
@@ -163,7 +166,9 @@ exec(sys.stdin.read())
 OUT=""; ERR=""; RC=0
 run_case() {
     local d="$work/case-$1"
-    OUT="$("$pr" --export-file "$d/export.json" 2>"$work/err"; printf x)"; RC=$?
+    # The x keeps trailing newlines; the renderer's own status is the
+    # substitution's, so a renderer that prints and then fails is caught.
+    OUT="$("$pr" --export-file "$d/export.json" 2>"$work/err"; rc=$?; printf x; exit "$rc")"; RC=$?
     OUT="${OUT%x}"
     ERR="$(cat "$work/err")"
 }
@@ -176,13 +181,14 @@ same_pairs() {
     local d="$work/case-$1" got
     "$ps" --export-file "$d/export.json" --status-file "$d/status.json" \
         --now 2026-03-02T10:59:00Z > "$d/state.json" 2>/dev/null
-    "$pr" --export-file "$d/export.json" > "$d/rulings.md" 2>/dev/null
+    if ! "$pr" --export-file "$d/export.json" > "$d/rulings.md" 2>/dev/null; then
+        echo "renderer exited $?"; return
+    fi
     got="$(python3 - "$d/state.json" "$d/rulings.md" <<'PY'
 import json, re, sys
 state = json.load(open(sys.argv[1]))
-ens = state.get("ensemble")
-if ens is None:
-    print("no ensemble object"); sys.exit()
+# No ensemble object: the gate judged no pass and honours no overrule.
+ens = state.get("ensemble") or {"overruled": [], "digests": []}
 gate = {(o["digest"], o["id"]) for o in ens["overruled"]}
 mine = set()
 for ln in open(sys.argv[2]).read().split("\n"):
@@ -340,6 +346,46 @@ d="$work/case-tmpl"
 "$ps" --export-file "$d/export.json" --status-file "$d/status.json" --now 2026-03-02T10:59:00Z > "$d/state.json"
 check "(tmpl) the gate reads B1 / Q1 / Digest-Blocking 1, not malformed" '["B1"] ["Q1"] 1 null' \
     "$(jq -c '.ensemble.digests[0].blocking' "$d/state.json") $(jq -c '.ensemble.digests[0].questions' "$d/state.json") $(jq -r '.ensemble.digest_blocking' "$d/state.json") $(jq -r '.ensemble.digests[0].malformed' "$d/state.json")"
+run_case tmpl
+check "(tmpl) Already ruled bullets are no ruling: the None file" "$none"$'\n' "$OUT"
+check "(tmpl) the printed pairs are the gate's" "same 0" "$(same_pairs tmpl)"
+
+printf '\n== the gate'"'"'s opt-in: no X-Lkml-Ensemble, no rulings ==\n'
+gen optout <<'PY'
+b1 = ("A defect", ["- Where: lib/a.py:1"])
+msgs = green() + [marker(21), digest(22, digest_body([b1])),
+                  op(23, "Digest-Overrule: m022 B1 -- fine")]
+msgs[0]["headers"] = [h for h in msgs[0]["headers"] if h[0] != "X-Lkml-Ensemble"]
+write(D, msgs)
+PY
+run_case optout
+check "(optout) exits 0" "0" "$RC"
+check "(optout) the None file, byte for byte" "$none"$'\n' "$OUT"
+contains "(optout) stderr says why" "$ERR" "not an ensemble-gated main thread"
+check "(optout) the printed pairs are the gate's" "same 0" "$(same_pairs optout)"
+
+printf '\n== malformed message records vs. unreadable placeholders ==\n'
+gen nullhdr <<'PY'
+b1 = ("A defect", ["- Where: lib/a.py:1"])
+o = op(23, "Digest-Overrule: m022 B1 -- fine")
+o["headers"] = None
+write(D, green() + [marker(21), digest(22, digest_body([b1])), o])
+PY
+run_case nullhdr
+check "(nullhdr) a record with headers: null exits 1, nothing on stdout" "1 " "$RC $OUT"
+contains "(nullhdr) the error names the file and the seq" "$ERR" "Error: $work/case-nullhdr/export.json: malformed message record(s) (seq 23)"
+
+gen placeholder <<'PY'
+b1 = ("A defect", ["- Where: lib/a.py:1"])
+write(D, green() + [marker(21), digest(22, digest_body([b1])),
+    {"seq": 23, "error": "unreadable", "file": "m023.eml"},
+    op(24, "Digest-Overrule: m022 B1 -- fine")])
+PY
+run_case placeholder
+check "(placeholder) the mail store's error placeholder is not fatal" "0" "$RC"
+check "(placeholder) the readable ruling is still printed" "1" "$(grep -c '^## Ruling' <<<"$OUT")"
+contains "(placeholder) and the unreadable message is noted" "$ERR" "1 unreadable message(s) in the export (seq 23)"
+check "(placeholder) the printed pairs are the gate's" "same 1" "$(same_pairs placeholder)"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [[ $fail -eq 0 ]]
