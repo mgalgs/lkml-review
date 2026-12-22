@@ -21,8 +21,13 @@
 #     exist, or a digest on a child no marker names, is skipped with a
 #     stderr note;
 #   - the no-rulings output, byte for byte;
-#   - the reviewed head: X-Review-Target, else the `Sub-panel digest:`
-#     line, else `unknown`; rulings on an older head count too;
+#   - the reviewed head: X-Review-Target, else the sha of the marker
+#     naming the digest's child, which wins over the `Sub-panel digest:`
+#     line (`unknown` and the title fallback are unreachable through the
+#     gate: a digest counts only on a marked child, and every marker
+#     carries a full sha); rulings on an older head count too;
+#   - an item's quote runs over its `###` subheadings and stops at a
+#     `##<tab>` section heading;
 #   - a malformed or unreadable export fails non-zero, naming the file,
 #     with nothing on stdout -- a message record with headers: null too,
 #     while the mail store's `error` placeholder is only noted;
@@ -305,21 +310,49 @@ check "(none) the printed pairs are the gate's" "same 0" "$(same_pairs none)"
 printf '\n== reviewed head fallbacks, rulings across heads ==\n'
 gen heads <<'PY'
 b1 = ("Old-head defect", ["- Where: lib/a.py:1"])
-# Pass 1 reviewed B (an older head) and says so only on its first line;
-# pass 2's digest names no head anywhere; pass 3 on A has the header.
+# Neither digest has X-Review-Target. Pass 1's marker names C (an older
+# head) while its title line names B: the marker wins. Pass 2's digest
+# names no head anywhere: its marker's A is printed.
 d1 = digest(22, digest_body([b1], title="Sub-panel digest: 3 reviews of %s..%s" % (BASE, B)),
             child=CH1, sha_=None, digest_of="e1e1e1e1")
 d2 = digest(24, digest_body([b1], title="Ensemble digest."), child=CH2, sha_=None,
             digest_of="e2e2e2e2")
-write(D, green() + [marker(21, child=CH1, sha_=B), d1,
+write(D, green() + [marker(21, child=CH1, sha_=C), d1,
     marker(23, child=CH2, sha_=A, attempt=1), d2,
     op(25, "Digest-Overrule: e2e2e2e2 B1 -- second\nDigest-Overrule: e1e1e1e1 B1 -- first")])
 PY
 run_case heads
-check "(heads) line order within a message, and the title-line head" \
-    "## Ruling 1: digest e2e2e2e2 B1 (reviewed head unknown)|## Ruling 2: digest e1e1e1e1 B1 (reviewed head $(printf 'b%.0s' $(seq 40)))" \
+check "(heads) line order within a message, and the marker's sha over the title line" \
+    "## Ruling 1: digest e2e2e2e2 B1 (reviewed head $(printf 'a%.0s' $(seq 40)))|## Ruling 2: digest e1e1e1e1 B1 (reviewed head $(printf 'c%.0s' $(seq 40)))" \
     "$(grep '^## Ruling' <<<"$OUT" | paste -sd'|')"
 check "(heads) the printed pairs are the gate's" "same 2" "$(same_pairs heads)"
+
+printf '\n== an item quote ends at the gate'"'"'s structure, not at ### ==\n'
+gen sub <<'PY'
+b1 = ("The parser drops a field", ["- Where: lib/p.py:3", "", "### Details", "",
+      "The third field is lost.", "", "### Repro", "", "  run p.py on x.csv"])
+body = digest_body([b1]).replace("## Questions for the author", "##\tQuestions for the author")
+write(D, green() + [marker(21), digest(22, body),
+    op(23, "Digest-Overrule: m022 B1 -- the field is unused")])
+PY
+run_case sub
+check "(sub) exits 0" "0" "$RC"
+expected="$(cat <<'EOF'
+> ### B1. The parser drops a field
+> - Where: lib/p.py:3
+>
+> ### Details
+>
+> The third field is lost.
+>
+> ### Repro
+>
+>   run p.py on x.csv
+EOF
+)"
+check "(sub) the item is quoted whole, up to the tab-separated ## heading" \
+    "$expected" "$(sed -n '/^> ### B1\./,$p' <<<"$OUT")"
+check "(sub) the printed pairs are the gate's" "same 1" "$(same_pairs sub)"
 
 printf '\n== malformed exports fail loudly ==\n'
 d="$work/case-bad"; mkdir -p "$d"

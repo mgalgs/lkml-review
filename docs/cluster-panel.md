@@ -861,8 +861,11 @@ opener runs, when it opens a pass,
 (plumbing: run it from the checkout, it is not installed on PATH) and
 attaches its stdout to the child root as `prior-rulings.md`. The file
 lists every ruling: the overrule line, the head its digest reviewed (the
-digest's `X-Review-Target`, else the head on its `Sub-panel digest:` line,
-else `unknown`) and the overruled item's full text, quoted. With none it
+digest's `X-Review-Target`, else the sha of the `@ensemble-opener` marker
+that names the digest's child thread, else the head on its `Sub-panel
+digest:` line, else `unknown`) and the overruled item's full text, quoted:
+everything from its `### B<n>.` heading to the next item heading, `##`
+section heading or trailer, so `###` subheadings inside it stay in. With none it
 says so in one line.
 
 A ruling is exactly what the gate honours: the script calls

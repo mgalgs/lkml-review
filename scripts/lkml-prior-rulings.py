@@ -56,11 +56,15 @@ within it:
     > - Where: ...
 
 The quote is the item's text in the first digest the line closes it on:
-from its `### B<n>.` heading up to the next `### ` or `## ` heading (or a
-Digest-Blocking:/Digest-Incomplete: trailer), trailing blank lines
-dropped. The reviewed head is that digest's X-Review-Target sha, else the
-<head> on its first line `Sub-panel digest: <k> reviews of
-<base>..<head>`, else `unknown`. With no rulings the file says "None: ..."
+from its `### B<n>.` heading up to the next unquoted line the gate reads
+as an item heading (`### B<n>.`, `### Q<n>.`, `### N<n>.`), the next
+unquoted section heading (`##`, blanks, text; not `###`), or a
+Digest-Blocking:/Digest-Incomplete: trailer, trailing blank lines
+dropped. A `### Repro` or other `###` subheading inside the item is part
+of it. The reviewed head is that digest's X-Review-Target sha, else the
+sha of the @ensemble-opener marker that names its child thread (the one
+the gate matched it by), else the <head> on its first line `Sub-panel
+digest: <k> reviews of <base>..<head>`, else `unknown`. With no rulings the file says "None: ..."
 -- which is printed only after the export was read and judged.
 
 Exit 0 when the file was printed; 1 when the export is unreadable or
@@ -85,6 +89,9 @@ INTRO = ("@operator overruled these blocking items from earlier ensemble "
          "head its digest reviewed, named below.")
 NONE = ("None: @operator has overruled no blocking item on this pull "
         "request's ensemble digests.")
+# A section heading as the gate's template writes one: `##`, blanks the
+# way the gate matches them, then text. `###` is a subheading, not this.
+SECTION_RE = re.compile(r"##[ \t]+\S.*")
 DIGEST_TITLE_RE = re.compile(
     r"Sub-panel digest:[ \t]+\S+[ \t]+reviews?[ \t]+of[ \t]+(\S+)\.\.(\S+)")
 
@@ -102,11 +109,14 @@ def load_panel_state():
     return mod
 
 
-def reviewed_head(ps, m):
-    """The head a digest reviewed: its X-Review-Target sha, else the head
-    on its `Sub-panel digest:` first line, else 'unknown'."""
+def reviewed_head(ps, m, marker_sha):
+    """The head a digest reviewed: its X-Review-Target sha, else the sha
+    of the @ensemble-opener marker for its child thread, else the head on
+    its `Sub-panel digest:` first line, else 'unknown'."""
     if m["sha"]:
         return m["sha"]
+    if marker_sha:
+        return marker_sha
     for ln in m["body"].split("\n"):
         if ln.strip(ps.SPACE) == "":
             continue
@@ -119,7 +129,10 @@ def reviewed_head(ps, m):
 
 def item_text(ps, body, bid):
     """B item `bid`'s lines in a digest body: its unquoted heading (the
-    gate's DIGEST_ITEM_RE) up to the next heading or trailer."""
+    gate's DIGEST_ITEM_RE) up to the next unquoted item heading the gate
+    recognises, the next unquoted `## ` section heading, or a
+    Digest-Blocking:/Digest-Incomplete: trailer. A `### Repro` or other
+    `###` subheading that is not an item heading stays in the item."""
     lines = body.split("\n")
     out = None
     for ln in lines:
@@ -130,8 +143,9 @@ def item_text(ps, body, bid):
             if mt and ps.item_key(mt.group(1), mt.group(2)) == bid:
                 out = [ln.rstrip("\r")]
             continue
-        if (bare.startswith("### ") or bare.startswith("## ")
-                or ps.DIGEST_ITEM_RE.fullmatch(bare)
+        quoted = ps.QUOTED_RE.match(ln)
+        if ((not quoted and (ps.DIGEST_ITEM_RE.fullmatch(bare)
+                             or SECTION_RE.fullmatch(bare)))
                 or bare.startswith(ps.DIGEST_BLOCKING_PREFIX)
                 or bare.startswith(ps.DIGEST_INCOMPLETE_PREFIX)):
             break
@@ -143,8 +157,9 @@ def item_text(ps, body, bid):
 
 
 def rulings_of(ps, export, notes):
-    """An export -> [(overrule, digest message)], the gate's rulings in
-    overrule-line order. Raises ps.InputError on a malformed export."""
+    """An export -> [(overrule, digest message, marker sha)], the gate's
+    rulings in overrule-line order; the marker sha is that of the
+    @ensemble-opener marker naming the digest's child thread. Raises ps.InputError on a malformed export."""
     if not isinstance(export, dict) or not isinstance(export.get("thread"), str) \
             or not isinstance(export.get("messages"), list):
         raise ps.InputError("mail export is not a thread object "
@@ -191,10 +206,11 @@ def rulings_of(ps, export, notes):
     out = []
     for i, o in enumerate(overrules):
         line = f"Digest-Overrule: {o['target']} {o['id']}"
-        closes = [m for m, _, _, _, ruled in matched
+        closes = [(m, by_child[child]["sha"])
+                  for m, child, _, _, ruled in matched
                   if ruled.get(o["id"]) == i]
         if closes:
-            out.append((o, closes[0]))
+            out.append((o,) + closes[0])
             continue
         named = [(m, parsed[0], ruled) for m, _, of, parsed, ruled in matched
                  if o["target"] in (m["id"], of)]
@@ -212,11 +228,11 @@ def render(ps, rulings):
     if not rulings:
         return f"{TITLE}\n\n{NONE}\n"
     parts = [TITLE, INTRO]
-    for n, (o, m) in enumerate(rulings, 1):
+    for n, (o, m, marker_sha) in enumerate(rulings, 1):
         quoted = "\n".join("> " + ln if ln.strip(ps.SPACE) else ">"
                            for ln in item_text(ps, m["body"], o["id"]))
         parts.append(f"## Ruling {n}: digest {o['target'][:8]} {o['id']} "
-                     f"(reviewed head {reviewed_head(ps, m)})")
+                     f"(reviewed head {reviewed_head(ps, m, marker_sha)})")
         parts.append(f"Digest-Overrule: {o['target']} {o['id']} -- "
                      f"{o['reason']}")
         parts.append(quoted)
