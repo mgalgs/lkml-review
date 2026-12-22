@@ -2572,6 +2572,51 @@ def ensemble_base(msgs, frozen_head):
     return raw.lower(), None, src
 
 
+def ensemble_digest_rulings(msgs, roster, panel, by_child):
+    """The gate's Digest-Overrule matching -> (overrules, matched).
+
+    overrules: @operator's unquoted `Digest-Overrule:` lines, in thread
+    order then line order, each {"target" (the digest id as written),
+    "id" (B<n>), "message_id", "reason"}. matched: one tuple per ensemble
+    digest (a relayed digest whose X-Lkml-Sub-Panel is a marker's child,
+    from neither a seat nor @operator), in thread order: (message,
+    child thread, its X-Lkml-Digest-Of or None, parse_ensemble_body's
+    result, {B id: index in overrules of the first line that closes
+    it}). A line closes a B when it names the digest's relayed id or its
+    X-Lkml-Digest-Of and the digest has that B. lkml-prior-rulings.py
+    reads this too, so its ruling list is the gate's."""
+    seats = set(panel) | {s for s in (roster["author"], roster["secretary"]) if s}
+    overrules = []
+    for m in msgs:
+        if not (m["ok"] and m["from"] == OPERATOR):
+            continue
+        for ln in plain_lines(m["body"]):
+            mt = DIGEST_OVERRULE_RE.fullmatch(ln)
+            if mt:
+                overrules.append({"target": mt.group(1),
+                                  "id": item_key("B", mt.group(2)),
+                                  "message_id": m["id"],
+                                  "reason": mt.group(3)})
+    matched = []
+    for m in msgs[1:]:
+        if not m["ok"] or m["from"] in seats or m["from"] == OPERATOR:
+            continue
+        subs = set(header_values(m, SUB_PANEL_HEADER))
+        if len(subs) != 1 or next(iter(subs)) not in by_child:
+            continue
+        child_id = next(iter(subs))
+        of = set(header_values(m, DIGEST_OF_HEADER))
+        digest_of = next(iter(of)) if len(of) == 1 else None
+        parsed = parse_ensemble_body(m["body"])
+        ruled = {}
+        for i, o in enumerate(overrules):
+            if (o["target"] in (m["id"], digest_of) and o["id"] in parsed[0]
+                    and o["id"] not in ruled):
+                ruled[o["id"]] = i
+        matched.append((m, child_id, digest_of, parsed, ruled))
+    return overrules, matched
+
+
 def ensemble_of(msgs, roster, panel, frozen_head, secretary, now):
     """The ensemble pass for the frozen head -> (ensemble object, gate),
     `gate` holding what the status step needs and nothing reported. See
@@ -2583,37 +2628,20 @@ def ensemble_of(msgs, roster, panel, frozen_head, secretary, now):
     for mk in markers:
         by_child[mk["child"]] = mk
     author = roster["author"]
-    seats = set(panel) | {s for s in (author, roster["secretary"]) if s}
-
-    overrules, waivers = [], []
+    overrules, matched = ensemble_digest_rulings(msgs, roster, panel, by_child)
+    waivers = []
     for m in msgs:
         if not (m["ok"] and m["from"] == OPERATOR):
             continue
         for ln in plain_lines(m["body"]):
-            mt = DIGEST_OVERRULE_RE.fullmatch(ln)
-            if mt:
-                overrules.append((mt.group(1), item_key("B", mt.group(2)),
-                                  m["id"]))
             mt = DIGEST_WAIVE_RE.fullmatch(ln)
             if mt and sha is not None and sha.startswith(mt.group(1).lower()):
                 waivers.append(m["id"])
 
     digests, overruled = [], []
-    for m in msgs[1:]:
-        if not m["ok"] or m["from"] in seats or m["from"] == OPERATOR:
-            continue
-        subs = set(header_values(m, SUB_PANEL_HEADER))
-        if len(subs) != 1 or next(iter(subs)) not in by_child:
-            continue
-        child_id = next(iter(subs))
-        of = set(header_values(m, DIGEST_OF_HEADER))
-        digest_of = next(iter(of)) if len(of) == 1 else None
-        blocking, questions, n, incomplete, bad = parse_ensemble_body(m["body"])
-        ruled = {}
-        for target_id, bid, mid in overrules:
-            if (target_id in (m["id"], digest_of) and bid in blocking
-                    and bid not in ruled):
-                ruled[bid] = mid
+    for m, child_id, digest_of, (blocking, questions, n, incomplete, bad), \
+            ruled_at in matched:
+        ruled = {b: overrules[i]["message_id"] for b, i in ruled_at.items()}
         overruled += [{"id": b, "digest": m["id"], "message_id": ruled[b]}
                       for b in item_order(ruled)]
         later = [x for x in msgs if x["ok"] and x["seq"] > m["seq"]

@@ -808,8 +808,9 @@ when the panel would sign off. The opener:
 1. Starts a child thread (`fleet/kickoffs/sub-panel.md`) whose root carries
    `X-Lkml-Parent-Thread`, `X-Lkml-Ensemble-Pass: <sha> <attempt>` and
    `X-Lkml-Ensemble-Base: <base sha>`, with the PR description attached as
-   `pr-description.md`. The seats and the verifier read the base from that
-   header and never compute one.
+   `pr-description.md` and the operator's prior rulings as
+   `prior-rulings.md` ("Prior rulings", below). The seats and the verifier
+   read the base from that header and never compute one.
 2. Posts a **marker** into the parent: From `@ensemble-opener`, `To:` the
    root's `From:` (it wakes nobody), carrying
    `X-Lkml-Ensemble-Started: <child thread id> <sha> <attempt>`. It never
@@ -847,6 +848,40 @@ On the parent:
 
 A blocking item is fixed by a new head: the next sign-off gets a new pass.
 `fleet/personas/pr-author.md`, "Ensemble digests", has the author's side.
+
+### Prior rulings
+
+Each pass is a fresh set of reviewers. Left alone, the next pass finds an
+overruled item again, its digest blocks again, and the operator overrules
+it again, for as many passes as the finding keeps turning up. So the
+opener runs, when it opens a pass,
+
+    lkml-prior-rulings.py --export-file <the parent's mail export>
+
+and attaches its stdout to the child root as `prior-rulings.md`. The file
+lists every ruling: the overrule line, the head its digest reviewed (the
+digest's `X-Review-Target`, else the sha of the `@ensemble-opener` marker
+that names the digest's child thread, else the head on its `Sub-panel
+digest:` line, else `unknown`) and the overruled item's full text, quoted:
+everything from its `### B<n>.` heading to the next item heading, `##`
+section heading or trailer, so `###` subheadings inside it stay in. With none it
+says so in one line.
+
+A ruling is exactly what the gate honours: the script calls
+`lkml-panel-state.py`'s own matching, so its `(digest, B<n>)` pairs are
+the gate's `ensemble.overruled` for the same export, across every head and
+attempt, whoever posted as `@operator`. An overrule the gate ignored (no
+such digest, no such item, a child with no marker) is left out, with a
+note on stderr. An unreadable or malformed export exits non-zero; it
+never prints an empty file.
+
+The verifier (`ens-verifier.md`, step 5) lists a finding under its
+digest's `## Already ruled` section, not as a `B` or `Q` item, only when it
+is the same failure as a ruled item, on code that has not changed since
+the ruled head in a way that matters. Anything the ruling did not cover is
+judged as before. That section is prose for the reader: the gate reads
+only the `### B<n>.` and `### Q<n>.` headings, so a bullet there that
+mentions `B3` adds no item and does not change `Digest-Blocking`.
 
 ### What the gate reports
 

@@ -66,6 +66,7 @@ PORCELAIN=(
     lkml-gap-monitor.py
     lkml-mailbox.sh
     lkml-panel-state.py
+    lkml-prior-rulings.py
     lkml-render.py
     lkml-replay.sh
     lkml-revise.sh

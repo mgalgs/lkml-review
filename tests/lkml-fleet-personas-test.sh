@@ -189,7 +189,7 @@ HASHES
 # tests/*-test.sh. Pin both paths and the contract path's reporting.
 ci_md="$texts_dir/ci.md"
 has_flat() { # like has, but the file is flattened so a needle may span a wrap
-    if tr '\n' ' ' < "$1" | sed 's/  */ /g' | grep -qF -- "$2"; then
+    if tr '\n' ' ' < "$1" | sed 's/  */ /g' | grep -F -- "$2" >/dev/null; then
         ok "$3"
     else
         no "$3" "'$2' not found in $(basename "$1")"
@@ -214,6 +214,29 @@ has "$personas_dir/ens-verifier.md" "Panel-Version: <the number in the root's X-
 if grep -qF 'Panel-Version: <the version under review>' "$personas_dir/ens-verifier.md"; then
     no "ens-verifier.md no longer asks for 'the version under review' in Panel-Version" "still present"
 else ok "ens-verifier.md no longer asks for 'the version under review' in Panel-Version"; fi
+# The verifier reads the operator's prior rulings (lkml-prior-rulings.py's
+# prior-rulings.md) and lists a finding already ruled on under its own
+# section instead of raising it as a B or Q item again. The section sits
+# before the trailers, which must stay the last lines of the body.
+# shellcheck disable=SC2016  # literal backticks in the needle
+has "$personas_dir/ens-verifier.md" 'The operator'"'"'s prior rulings are the attachment `prior-rulings.md`' \
+    "ens-verifier.md reads prior-rulings.md"
+has "$personas_dir/ens-verifier.md" "5. Check each blocking finding and each question against the prior" \
+    "ens-verifier.md has the prior-rulings step"
+has_flat "$personas_dir/ens-verifier.md" "When you are unsure whether a ruling covers a finding, it does not." \
+    "ens-verifier.md's step 5 fails toward raising the finding"
+# A ruling whose reason expects a later push to fix it covers nothing once
+# a later head still fails; and an unusable attachment means no rulings.
+has_flat "$personas_dir/ens-verifier.md" 'A reason that expects this pull request to change ("the author fixes this in the next push", "v5 will handle it") covers nothing once a later head still has the failure: raise it as usual, name the ruling, and say the expected fix has not landed.' \
+    "ens-verifier.md's step 5 lets a fix-expected ruling lapse on a later head"
+has_flat "$personas_dir/ens-verifier.md" "If it is empty or is not a list of rulings, treat it the same way and say so in the digest's first line." \
+    "ens-verifier.md treats an empty or unusable prior-rulings.md as no rulings"
+order="$(awk '/^## Dropped \(not defects\)$/{print "dropped"} /^## Already ruled$/{print "ruled"} /^Digest-Blocking: </{print "trailer"}' "$personas_dir/ens-verifier.md" | paste -sd' ')"
+if [[ "$order" == "dropped ruled trailer" ]]; then
+    ok "ens-verifier.md's template puts Already ruled after Dropped, before the trailers"
+else
+    no "ens-verifier.md's template puts Already ruled after Dropped, before the trailers" "got '$order'"
+fi
 # shellcheck disable=SC2016  # literal backticks in the needle
 has_flat "$personas_dir/ens-cxr.md" 'Run `codex --dangerously-bypass-approvals-and-sandbox review --base ensemble-base`' \
     "ens-cxr.md runs the nested codex review without codex's own sandbox"
@@ -756,7 +779,7 @@ sec_sub="$(sed -n '/^## On a sub-panel thread/,/^## /p' "$sec")"
 for needle in 'On every other thread, ignore this section' 'deduplicated across seats' \
               "not from the seat's trailer" 'Digest-Blocking: <N>' 'reproduced' \
               'docs/cluster-panel.md' 'You write exactly one message on a sub-panel'; do
-    if tr '\n' ' ' <<<"$sec_sub" | sed 's/  */ /g' | grep -qF -- "$needle"; then
+    if tr '\n' ' ' <<<"$sec_sub" | sed 's/  */ /g' | grep -F -- "$needle" >/dev/null; then
         ok "secretary.md's sub-panel section: $needle"
     else
         no "secretary.md's sub-panel section: $needle" "not found"
@@ -1040,12 +1063,12 @@ has_flat "$pra" 'then the seats those pushes listed, together, and every seat th
     "pr-author.md waits on a seat with nothing to carry in step 4"
 has_flat "$pra" 'A seat that never answered a version that owed it a fresh verdict has nothing to carry past that version, however old its last verdict is.' \
     "pr-author.md carries no verdict past a version the seat never answered"
-if tr '\n' ' ' < "$pra" | sed 's/  */ /g' | grep -qF 'latest verdict on an earlier version carried forward'; then
+if tr '\n' ' ' < "$pra" | sed 's/  */ /g' | grep -F 'latest verdict on an earlier version carried forward' >/dev/null; then
     no "pr-author.md drops the carry-any-earlier-verdict rule" "still present"
 else ok "pr-author.md drops the carry-any-earlier-verdict rule"; fi
 has_flat "$texts_dir/secretary.md" 'A seat that never answered a version that owed it a fresh verdict has nothing to carry past that version' \
     "secretary.md carries no verdict past a version the seat never answered"
-if tr '\n' ' ' < "$texts_dir/secretary.md" | sed 's/  */ /g' | grep -qF 'else on its latest verdict on an earlier version, carried forward'; then
+if tr '\n' ' ' < "$texts_dir/secretary.md" | sed 's/  */ /g' | grep -F 'else on its latest verdict on an earlier version, carried forward' >/dev/null; then
     no "secretary.md drops the carry-any-earlier-verdict rule" "still present"
 else ok "secretary.md drops the carry-any-earlier-verdict rule"; fi
 has "$pra" 'the local branch `upstream`' \
@@ -1117,7 +1140,7 @@ has_flat "$sec" 'a fix only in the panel'"'"'s own commits above the frozen head
 has_flat "$pra" 'A seat'"'"'s own reply carrying `X-Version: N` always wins' \
     "pr-author.md prefers a seat's own reply on N over a carried verdict"
 for stale in 'The version count is 1 plus the number of' 'does not count toward Version-Limit'; do
-    if tr '\n' ' ' < "$pra" | sed 's/  */ /g' | grep -qF -- "$stale"; then
+    if tr '\n' ' ' < "$pra" | sed 's/  */ /g' | grep -F -- "$stale" >/dev/null; then
         no "pr-author.md dropped the old Version-Limit rule: $stale" "still present"
     else
         ok "pr-author.md dropped the old Version-Limit rule: $stale"
@@ -1185,6 +1208,7 @@ if [[ -f "$prk" ]]; then
     has_flat "$prk" '"I could not run it" ends the run, not the check' \
         "pr-review.md does not let a missing tool end the check"
     for mem_kickoff in "$prk" "$repo_dir/fleet/kickoffs/sub-panel.md"; do
+        # shellcheck disable=SC2016 # the backticks are literal markdown
         has_flat "$mem_kickoff" 'your prompt'"'"'s `## Memory limit` section names how much your whole sandbox may use' \
             "$(basename "$mem_kickoff") points seats at their memory limit"
         has_flat "$mem_kickoff" 'run it on a fraction of that input, measure, and extrapolate' \
@@ -1329,7 +1353,7 @@ else
     # shellcheck disable=SC2016  # literal backticks in the needles
     for needle in '`blocking`' '`should-fix`' '`nit`' 'first thing in the body' \
                   'one physical line' 'never the deliverable' 'reference' 'first blank line'; do
-        if tr '\n' ' ' <<<"$sec_findings" | sed 's/  */ /g' | grep -qF -- "$needle"; then
+        if tr '\n' ' ' <<<"$sec_findings" | sed 's/  */ /g' | grep -F -- "$needle" >/dev/null; then
             ok "findings block section pins: $needle"
         else
             no "findings block section pins: $needle" "not found"
@@ -1373,7 +1397,7 @@ for needle in 'X-Lkml-Parent-Thread: <parent thread' '`X-Lkml-Sub-Panel`' '`X-Lk
               'fleet/kickoffs/sub-panel.md' '`sub-panel-digest.md`' '`Digest-Blocking: <N>`' \
               '| `parent_thread` |' '| `digest_blocking` |' '## Sub-panel`'; do
     contains_flat=0
-    tr '\n' ' ' <<<"$sub_doc" | sed 's/  */ /g' | grep -qF -- "$needle" && contains_flat=1
+    tr '\n' ' ' <<<"$sub_doc" | sed 's/  */ /g' | grep -F -- "$needle" >/dev/null && contains_flat=1
     if (( contains_flat )); then ok "docs: the Sub-panel section names $needle"
     else no "docs: the Sub-panel section names $needle" "not found"; fi
 done
@@ -1401,7 +1425,7 @@ if grep -qF 'runs no wake gate for mail from the operator' <<<"$cap_doc" \
 else
     no "docs: operator mail bypasses the capacity check" "not found"
 fi
-if tr '\n' ' ' < "$cluster_doc" | sed 's/  */ /g' | grep -qiE 'nothing re-asks|not re-asked|promise no timer'; then
+if tr '\n' ' ' < "$cluster_doc" | sed 's/  */ /g' | grep -iE 'nothing re-asks|not re-asked|promise no timer' >/dev/null; then
     no "docs: no claim that nothing re-asks a capacity defer" "found"
 else
     ok "docs: no claim that nothing re-asks a capacity defer"
