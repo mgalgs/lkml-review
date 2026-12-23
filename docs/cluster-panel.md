@@ -363,7 +363,19 @@ How the gate reads a carry:
   convergence therefore signs off at the new head. Every seat's latest verdict
   and the secretary's trailer carry forward. A carried `RESPIN` contradicts a
   target that is its own frozen head, so it blocks `CONVERGED` like any other
-  such verdict.
+  such verdict, with one exception, below.
+- **A taken `RESPIN`.** When the posted version converged `RESPIN` (every
+  gating seat settled on it, the secretary's trailer `CONVERGED` / `RESPIN`)
+  and the human then pushes that version's review target unchanged (the
+  pushed head's sha equals the target's sha, followed only by `carry`
+  pushes), the gate reads it as a carry version whatever the pushes' modes,
+  unless any push since the posted version is an `escalate`. `target.source`
+  is `respin-taken`. The carried `RESPIN` does not contradict here: the
+  frozen head is the content the panel approved, so the panel is `CONVERGED`
+  `SIGNED-OFF` on it with no new version and no fresh review
+  (`secretary.verdict` still says `RESPIN`). CI and, on an
+  ensemble-required root, the ensemble pass gate the new head as usual. A
+  later `carry` push chains from it like any carry version.
 - **A posted version that answers a push.** The author's first post after a
   push, whose `Frozen-Head` is that push's head, carries every seat the pushes
   since the previous version do not withhold: `recheck` withholds the seats it
@@ -530,7 +542,7 @@ The same additive change gives the object `tier` (`{"name", "reason",
 escalated-in seats; `roster.panel` stays the root's), `push` (the newest
 upstream-moved mail: its `mode`, `seats`, `malformed` text and whether it is
 `answered`, or null), `seats[].carried`, `secretary.carried`, and a
-`target.source` of `carry`. A carry version's frozen head is the pushed head,
+`target.source` of `carry` or `respin-taken`. A carry version's frozen head is the pushed head,
 so a panel that carries to convergence is `SIGNED-OFF` at the new head. See
 "Tiers and push modes".
 
