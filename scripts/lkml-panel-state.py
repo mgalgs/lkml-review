@@ -170,6 +170,22 @@ never rewrites anything. Two shapes:
     fresh one can exist), carry from the posted version. A carried RESPIN
     therefore contradicts a carry version (target == frozen head) and
     blocks CONVERGED, like any other RESPIN on a frozen head.
+  * A taken RESPIN. When the current posted version converged RESPIN
+    (every gating seat of the panel settled on it with nothing
+    outstanding, and the secretary's trailer on it CONVERGED / RESPIN),
+    no push since it is an escalate, and the newest push whose stamped
+    head IS that version's target sha is followed only by carry pushes,
+    the human took the approved content unchanged. Whatever those pushes'
+    modes, it is a carry version as above, with target.source
+    "respin-taken": target and frozen head are the newest push's head,
+    seats' verdicts and the secretary's trailer carry (a verdict on the
+    taken sha reports carried true). The one difference: the carried
+    RESPIN reads as SIGNED-OFF and does not contradict, because the
+    frozen head is the content the panel approved. The output's
+    "verdict" is SIGNED-OFF; secretary.verdict stays the RESPIN it said.
+    CI and the ensemble pass gate the new head as usual. A later carry
+    push chains from it the same way. In every other case a carried
+    RESPIN contradicts as before.
   * A posted version that answers a push. The author's version answers a
     push when it is the first post after it and its resolved frozen head
     is the push's stamped head; every push since the previous version then
@@ -662,7 +678,8 @@ Output (null, never an omitted key, for what is unknown):
      "pending_reason",                  # with PENDING only: ensemble-pass-
                                         # missing|ensemble-pass-running
      "target": {"branch","sha","version","set_by","set_at","source"},
-                                        # source: postmaster, mail or carry
+                                        # source: postmaster, mail, carry
+                                        # or respin-taken (see "Carry")
      "roster": {"author","panel","secretary","version_limit","frozen_head",
                 "suite","suite_seats","advisory"},
                                           # suite: string|null; suite_seats:
@@ -2164,7 +2181,46 @@ def carry_chain(seat, msgs, roster, pushes, versions, cur, synthetic):
     return chain, rechecked
 
 
-def carry_overlay(msgs, pushes, versions, cur, target, frozen_head):
+def respin_taken_candidate(pushes, versions, cur):
+    """Could the pushes since posted version `cur` be the human taking its
+    review target unchanged? True when none is an escalate, some push's
+    stamped head IS the posted target's sha, and every push after the
+    newest such one is a carry (a pure rebase of the taken content).
+    Whether the version converged RESPIN is converged_respin's to say."""
+    q = [p for p in pushes if p["seq"] > versions[cur]["seq"]]
+    if not q or any(p["mode"] == "escalate" for p in q):
+        return False
+    sha = versions[cur]["sha"]
+    k = next((i for i in range(len(q) - 1, -1, -1) if q[i]["sha"] == sha),
+             None)
+    return k is not None and all(p["mode"] == "carry" for p in q[k + 1:])
+
+
+def converged_respin(msgs, roster, panel, pushes, versions, cur, posted,
+                     suite_seats, answered, advisory, done_states):
+    """Did posted version `cur` converge RESPIN: the secretary's newest
+    trailer on it CONVERGED / RESPIN, and every gating seat of `panel`
+    settled on it (judged as if no push had followed) with nothing
+    outstanding?"""
+    sec, _ = judge_secretary(msgs, roster, posted)
+    if not (sec and sec["on_target"] and sec["status"] == "CONVERGED"
+            and sec["verdict"] == "RESPIN"):
+        return False
+    rulings, _ = parse_overrules(msgs, panel, versions[cur]["seq"], advisory)
+    gating = [a for a in panel if a not in advisory]
+    for seat in gating:
+        chain, rechecked = carry_chain(seat, msgs, roster, pushes, versions,
+                                       cur, False)
+        entry, why = judge_seat(seat, msgs, posted, suite_seats, chain,
+                                rechecked, answered)
+        entry, why = apply_overrule(entry, why, rulings, suite_seats)
+        if entry["state"] not in done_states or why:
+            return False
+    return bool(gating)
+
+
+def carry_overlay(msgs, pushes, versions, cur, target, frozen_head,
+                  taken=False):
     """-> (target, frozen_head, carry_from). When every push since the
     current posted version was a carry (so nobody was asked to look at
     anything) and the newest is not already that version's frozen head,
@@ -2172,19 +2228,24 @@ def carry_overlay(msgs, pushes, versions, cur, target, frozen_head):
     the newest push's stamped head (a carry does not move the postmaster's
     review target; only the author's post does), numbered one past the
     posted version per push (every human push counts). carry_from is the
-    posted target the verdicts carry from, None when no overlay applies."""
+    posted target the verdicts carry from, None when no overlay applies.
+    `taken` says the human took a converged RESPIN's target unchanged
+    (respin_taken_candidate and converged_respin): the overlay then
+    applies whatever the pushes' modes, with source "respin-taken"."""
     q = [p for p in pushes if p["seq"] > versions[cur]["seq"]]
-    if not q or any(p["mode"] != "carry" for p in q):
+    if not taken and (not q or any(p["mode"] != "carry" for p in q)):
         return target, frozen_head, None
     newest = q[-1]
-    if frozen_head is not None and frozen_head["sha"] == newest["sha"]:
+    if (not taken and frozen_head is not None
+            and frozen_head["sha"] == newest["sha"]):
         return target, frozen_head, None
     mail = next(m for m in msgs if m["seq"] == newest["seq"])
     version = target["version"]
     synthetic = {"branch": newest["branch"], "sha": newest["sha"],
                  "version": None if version is None else version + len(q),
                  "set_by": mail["from"] or None,
-                 "set_at": opt_str(mail["date"]), "source": "carry"}
+                 "set_at": opt_str(mail["date"]),
+                 "source": "respin-taken" if taken else "carry"}
     return (synthetic, {"sha": newest["sha"], "source": "upstream"},
             {"sha": target["sha"], "version": target["version"]})
 
@@ -2873,9 +2934,17 @@ def build_state(export, status, now):
                                 root_advisory, versions, cur)
     posted = target
     carry_from = None
+    # Under `ci` the suite's truth is CI's result, not a seat's claim: no
+    # seat owes a Suite-Run line, and none is read.
+    suite_seats = () if source == "ci" else roster["suite_seats"]
+    taken = (cur is not None and not child
+             and respin_taken_candidate(pushes, versions, cur)
+             and converged_respin(msgs, roster, panel, pushes, versions, cur,
+                                  target, suite_seats, answered, advisory,
+                                  done_states))
     if cur is not None:
         target, frozen_head, carry_from = carry_overlay(
-            msgs, pushes, versions, cur, target, frozen_head)
+            msgs, pushes, versions, cur, target, frozen_head, taken)
         if carry_from is not None:
             versions.append(dict(sha=target["sha"], version=target["version"],
                                  seq=pushes[-1]["seq"], branch=target["branch"]))
@@ -2884,9 +2953,6 @@ def build_state(export, status, now):
 
     ci, ci_reasons = ci_result(ci_records, frozen_head, target, source, trusted)
     reasons += ci_reasons
-    # Under `ci` the suite's truth is CI's result, not a seat's claim: no
-    # seat owes a Suite-Run line, and none is read.
-    suite_seats = () if source == "ci" else roster["suite_seats"]
     rulings, overrule_reasons = parse_overrules(
         msgs, panel, versions[cur]["seq"] if cur is not None else 0, advisory)
     for seat, why in overrule_reasons:
@@ -2899,6 +2965,10 @@ def build_state(export, status, now):
         entry, why = judge_seat(seat, msgs, target, suite_seats,
                                 chain, rechecked, answered)
         entry, why = apply_overrule(entry, why, rulings, suite_seats)
+        if taken and entry["sha"] == posted["sha"]:
+            # The taken target's sha is the posted version's: a verdict
+            # on it was given on that version and carries.
+            entry["carried"] = True
         entry["advisory"] = seat in advisory
         seats.append(entry)
         if child and entry["state"] in ANSWERED_STATES:
@@ -2927,10 +2997,17 @@ def build_state(export, status, now):
 
     pm, pm_reasons = postmaster_facts(status)
     reasons += pm_reasons
+    # The verdict the secretary's trailer reads as: a carried RESPIN on a
+    # target the human took unchanged reads as SIGNED-OFF (see "Carry").
+    read_verdict = secretary["verdict"] if secretary is not None else None
+    if (taken and secretary is not None and secretary["carried"]
+            and read_verdict == "RESPIN"):
+        read_verdict = "SIGNED-OFF"
     ensemble = ens_gate = None
     if ens_required:
-        ensemble, ens_gate = ensemble_of(msgs, roster, panel, frozen_head,
-                                         secretary, now)
+        ensemble, ens_gate = ensemble_of(
+            msgs, roster, panel, frozen_head,
+            secretary and dict(secretary, verdict=read_verdict), now)
 
     push = None
     if pushes:
@@ -2959,7 +3036,7 @@ def build_state(export, status, now):
             reasons.append("secretary says CONVERGED but the thread is not quiescent")
         if pm["flagged"]:
             reasons.append("secretary says CONVERGED but the thread is flagged")
-        contradiction = verdict_contradiction(secretary["verdict"], target, frozen_head)
+        contradiction = verdict_contradiction(read_verdict, target, frozen_head)
         if contradiction:
             reasons.append(contradiction)
 
@@ -2986,7 +3063,7 @@ def build_state(export, status, now):
     # converges as before: its bundle step must not stall.
     pending_reason = None
     if (status_word == "CONVERGED" and ensemble is not None
-            and secretary["verdict"] == "SIGNED-OFF"):
+            and read_verdict == "SIGNED-OFF"):
         held, pending_reason, held_reasons = ensemble_gate(ensemble, ens_gate)
         reasons += list(dict.fromkeys(held_reasons))
         if held is not None:
@@ -3005,7 +3082,7 @@ def build_state(export, status, now):
 
     # A sub-panel's outcome is digest_blocking: its trailer's SIGNED-OFF
     # closes the thread and must never read as a sign-off of the change.
-    verdict = secretary["verdict"] if status_word == "CONVERGED" and not child else None
+    verdict = read_verdict if status_word == "CONVERGED" and not child else None
     if status_word != "PENDING":
         pending_reason = None
     bundle = None

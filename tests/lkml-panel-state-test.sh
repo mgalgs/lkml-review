@@ -4674,6 +4674,172 @@ run_case cv6 --now 2026-03-02T12:00:00Z; o6="$OUT"; run_case cv7 --now 2026-03-0
 check "(cv6) with a blocking seat too: nothing but covers differs from the twin" \
     "$(jq -c 'del(.covers)' <<<"$OUT")" "$(jq -c 'del(.covers)' <<<"$o6")"
 
+printf '\n== RESPIN taken: the human pushes the approved target unchanged ==\n'
+# Shared shape: v2 is the author's re-roll T2 on the root's frozen head F,
+# every seat positive on T2 and the secretary CONVERGED RESPIN v2. The
+# human then pushes T2 itself (seq 30). The pushed head IS the content the
+# panel approved, so the verdicts and the trailer carry and the carried
+# RESPIN reads as SIGNED-OFF on a synthetic v3 whose target and frozen
+# head are both T2.
+cat >> "$work/fx.py" <<'FX'
+
+T2X = sha("2")[:-1] + "3"
+
+def rt_thread(pushes=((30, None),), ens=False, docs=None, trailer=None):
+    e = [frozen_root(), cover(2, T2, 2, "Re-roll after review.")]
+    e += panel_positive(sha=T2, ver=2, start=10)
+    if docs is not None:
+        e[-1] = msg(12, "@docs", docs, sha=T2, ver=2)
+    e.append(trailer or sec(20, "CONVERGED", 2, "RESPIN", T2, 2))
+    if ens:
+        e[0]["headers"].append(["X-Lkml-Ensemble", "required"])
+    for p in pushes:
+        seq, mode = p[0], p[1]
+        head = p[2] if len(p) > 2 else T2
+        extra = p[3] if len(p) > 3 else ()
+        up = upstream(seq, head, mode=mode, extra=extra,
+                      to=["@operator"] if mode == "carry" else None)
+        up["body"] += "\nBase: " + F
+        e.append(up)
+    return e
+FX
+rt_sum() { jr '"\(.status) \(.verdict) \(.target.source) v\(.target.version) \(.target.sha[:8]) \(.frozen_head.sha[:8]) \(.frozen_head.source) \(.push.answered)"'; }
+
+gen rt1 <<'PY'
+write(D, export(rt_thread()), status(sha=T2, ver=2))
+PY
+run_case rt1
+# Hand-worked: one push since v2, its head T2 == v2's target, v2 converged
+# RESPIN with every seat positive -> v3 at T2, frozen head T2 (upstream),
+# the push answered, the carried RESPIN read as SIGNED-OFF.
+check "(rt1) no mode: CONVERGED SIGNED-OFF on v3 at T2, frozen head T2" \
+    "CONVERGED SIGNED-OFF respin-taken v3 22222222 22222222 upstream true" "$(rt_sum)"
+check "(rt1) no reasons" "[]" "$(j .reasons)"
+check "(rt1) every seat carried positive from v2" "positive true|positive true|positive true" \
+    "$(jr '[.seats[] | "\(.state) \(.carried)"] | join("|")')"
+check "(rt1) the secretary's RESPIN trailer carries, as said" "RESPIN true true" \
+    "$(jr '"\(.secretary.verdict) \(.secretary.carried) \(.secretary.on_target)"')"
+check "(rt1) no bundle on a sign-off" "null" "$(j .bundle)"
+
+for m in recheck carry; do
+    gen "rt2-$m" <<PY
+extra = [["X-Lkml-Recheck-Seats", "core"]] if "$m" == "recheck" else ()
+write(D, export(rt_thread(pushes=((30, "$m", T2, extra),))), status(sha=T2, ver=2))
+PY
+    run_case "rt2-$m"
+    check "(rt2) mode $m: the same sign-off" \
+        "CONVERGED SIGNED-OFF respin-taken v3 22222222 22222222 upstream true" "$(rt_sum)"
+done
+
+gen rt2b <<'PY'
+# An intermediate non-escalate push does not block the rule: the newest
+# head is the approved content.
+write(D, export(rt_thread(pushes=((30, None, H), (31, "recheck", T2,
+    [["X-Lkml-Recheck-Seats", "core"]])))), status(sha=T2, ver=2))
+PY
+run_case rt2b
+check "(rt2b) an earlier push to another head: signed off on v4 at T2" \
+    "CONVERGED SIGNED-OFF respin-taken v4 22222222 22222222 upstream true" "$(rt_sum)"
+
+gen rt3 <<'PY'
+write(D, export(rt_thread(pushes=((30, "escalate", T2,
+    [["X-Lkml-Tier", "full"], ["X-Lkml-Add-Seats", "security"]]),))), status(sha=T2, ver=2))
+PY
+run_case rt3
+# Hand-worked: an escalate since v2 keeps today's behaviour: no overlay
+# (target is the posted v2, frozen head F), the push is unanswered and
+# the added seat owes a verdict.
+check "(rt3) the escalate is well-formed" "escalate null" "$(jr .push.mode) $(jr .push.malformed)"
+check "(rt3) escalate: not signed off, target stays the posted v2" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+check "(rt3) @security owes a verdict" "silent" "$(seat @security state)"
+reason_has "(rt3) the unanswered push is named" "the human author's newest push 22222222 (seq 30)"
+
+gen rt3b <<'PY'
+write(D, export(rt_thread(pushes=((30, "escalate", H,
+    [["X-Lkml-Tier", "full"], ["X-Lkml-Add-Seats", "security"]]),
+    (31, None, T2)))), status(sha=T2, ver=2))
+PY
+run_case rt3b
+check "(rt3b) an escalate earlier in the interval also withholds the rule" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+
+gen rt4 <<'PY'
+write(D, export(rt_thread(pushes=((30, None, T2X),))), status(sha=T2, ver=2))
+PY
+run_case rt4
+# Hand-worked: the pushed head differs from T2 in its last char: an ordinary
+# absent-mode push, unanswered; no overlay.
+check "(rt4) a different head: unchanged, not signed off" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+reason_has "(rt4) the unanswered push is named" "the human author's newest push 22222222 (seq 30)"
+check "(rt4) push sha is the one-off head" "$(printf '2%.0s' $(seq 39))3" "$(jr .push.sha)"
+
+gen rt5a <<'PY'
+write(D, export(rt_thread(docs="Changes-requested: the doc is wrong.")), status(sha=T2, ver=2))
+PY
+run_case rt5a
+check "(rt5a) a seat blocking on v2: unchanged, no overlay" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+reason_has "(rt5a) the unanswered push is named" "the human author's newest push 22222222 (seq 30)"
+
+gen rt5b <<'PY'
+write(D, export(rt_thread(trailer=sec(20, "IN-PROGRESS", 2, None, T2, 2))), status(sha=T2, ver=2))
+PY
+run_case rt5b
+check "(rt5b) the trailer not CONVERGED RESPIN: unchanged, no overlay" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+
+gen rt5c <<'PY'
+# The trailer CONVERGED SIGNED-OFF on v2 (a contradiction there): not a
+# converged RESPIN, so the rule does not apply.
+write(D, export(rt_thread(trailer=sec(20, "CONVERGED", 2, "SIGNED-OFF", T2, 2))), status(sha=T2, ver=2))
+PY
+run_case rt5c
+check "(rt5c) a SIGNED-OFF trailer on v2: unchanged, no overlay" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+
+gen rt6 <<'PY'
+write(D, export(rt_thread(ens=True)), status(sha=T2, ver=2))
+PY
+run_case rt6 --now 2026-03-02T10:40:00Z
+# Hand-worked: a pass never runs on a RESPIN target, so T2 has none yet.
+check "(rt6) ensemble-required: PENDING on T2" \
+    "PENDING ensemble-pass-missing missing 22222222" \
+    "$(jr .status) $(jr .pending_reason) $(ens state) $(jr '.ensemble.sha[:8]')"
+check "(rt6) the clock runs from the push" "2026-03-02T10:30:00Z" "$(ens clock_from)"
+
+gen rt7 <<'PY'
+write(D, export(rt_thread(pushes=((30, None), (31, "carry", T4)))), status(sha=T2, ver=2))
+PY
+run_case rt7
+# Hand-worked: after the rule applied at T2, a carry (pure rebase) to T4
+# chains as an ordinary carry: v4 at T4, the SIGNED-OFF reading carries.
+check "(rt7) a later carry push: SIGNED-OFF on v4 at T4" \
+    "CONVERGED SIGNED-OFF respin-taken v4 44444444 44444444 upstream true" "$(rt_sum)"
+
+gen rt7e <<'PY'
+write(D, export(rt_thread(pushes=((30, None), (31, "carry", T4)), ens=True)), status(sha=T2, ver=2))
+PY
+run_case rt7e --now 2026-03-02T10:40:00Z
+check "(rt7e) ensemble-required: PENDING, the pass missing on T4" \
+    "PENDING ensemble-pass-missing missing 44444444" \
+    "$(jr .status) $(jr .pending_reason) $(ens state) $(jr '.ensemble.sha[:8]')"
+
+gen rt7n <<'PY'
+write(D, export(rt_thread(pushes=((30, None), (31, None, T4)))), status(sha=T2, ver=2))
+PY
+run_case rt7n
+check "(rt7n) a later non-carry push after the taken one: unchanged, no overlay" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+
+run_case carry5
+# An ordinary carry version (the push is H, not v2's target T2): the
+# carried RESPIN still contradicts, as before.
+check "(rt8) an ordinary carry with a carried RESPIN still contradicts" \
+    "STALLED null carry v3 11111111 11111111 upstream true" "$(rt_sum)"
+reason_has "(rt8) named" "secretary verdict RESPIN contradicts target v3 (11111111)"
+
 printf '\n== invariants over every case above ==\n'
 inv_pf=false; inv_bad=""; inv_n=0; sub_bad=""; sub_n=0; adv_bad=""; adv_n=0; inv_conv=0; diff_bad=""; diff_n=0
 # Opt-in differential check: LKML_PANEL_STATE_BASELINE names the script as
