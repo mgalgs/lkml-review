@@ -379,11 +379,10 @@ How the gate reads a carry:
   it blocks as on any carry version. CI and, on an ensemble-required root,
   the ensemble pass gate the new head as usual. A later `carry` push
   chains from it like any carry version.
-  The wake path does not consult this reading: the wake gate wakes the
-  author seat on any push, and the author persona integrates a push that
-  is not a `carry` by posting a new version. Unless the CI side marks such
-  a push `carry`, the author is woken and may post a version anyway; the
-  gate's reading only holds while nobody does.
+  The wake gate skips the author seat on the taking push (its rule c0):
+  when `target.source` is `respin-taken` and the push's stamped head is
+  `target.sha`, there is nothing to integrate, so no new version is posted
+  and no seat re-reviews. Any other push still wakes the author.
 - **A posted version that answers a push.** The author's first post after a
   push, whose `Frozen-Head` is that push's head, carries every seat the pushes
   since the previous version do not withhold: `recheck` withholds the seats it

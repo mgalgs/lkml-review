@@ -170,8 +170,13 @@ handover variable is set):
 
 The author seat, after b:
 
+    c0 panel-state's target.source is "respin-taken" and the trigger's
+       stamped X-Upstream-Head sha is target.sha  -> exit 3
+       (the push took the converged RESPIN's target unchanged, so there
+       is nothing to integrate; the head is parsed by panel-state's own
+       upstream_head, imported from the sibling)
     c  the trigger has an X-Upstream-Head header  -> exit 0
-       (the human author's push always wakes the author)
+       (the human author's push otherwise always wakes the author)
     p  the trigger is an ensemble digest (in panel-state's
        ensemble.digests): its owed is true        -> exit 0
                                      otherwise    -> exit 3
@@ -265,6 +270,7 @@ The secretary seat, after b:
 Python 3 stdlib only.
 """
 
+import importlib.util
 import json
 import math
 import os
@@ -342,6 +348,31 @@ def panel_state(export_file, status_file):
     if not isinstance(state, dict) or state.get("schema") != SCHEMA:
         raise fail("lkml-panel-state.py schema is not %s" % SCHEMA)
     return state
+
+
+_PANEL_STATE = []
+
+
+def pushed_sha(msg):
+    """The sha of msg's stamped X-Upstream-Head, or None, parsed by the
+    sibling lkml-panel-state.py's upstream_head so the two never disagree
+    on what a push names."""
+    if not _PANEL_STATE:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "lkml-panel-state.py")
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "lkml_panel_state", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            mod.upstream_head
+        except Exception as e:
+            raise fail("cannot load upstream_head from %s: %s" % (path, e))
+        _PANEL_STATE.append(mod)
+    headers = msg.get("headers")
+    head = _PANEL_STATE[0].upstream_head(
+        {"headers": headers if isinstance(headers, list) else []})
+    return head[1] if head else None
 
 
 def is_child(export_file):
@@ -664,6 +695,13 @@ def judge(env, state, messages, trigger, agent, child):
     digest = open_digest(messages, author, secretary, panel, ensemble)
     if agent == secretary:
         decide_secretary(env, state, trigger, author, secretary, digest, child)
+    taken = state.get("target") or {}
+    if (taken.get("source") == "respin-taken" and taken.get("sha")
+            and has_header(trigger, "X-Upstream-Head")
+            and pushed_sha(trigger) == str(taken["sha"]).lower()):
+        raise Done(3, "skip %s: %s pushes the converged RESPIN's target %s "
+                      "unchanged; nothing to integrate (rule c0)"
+                   % (agent, env["FS_HOOK_MESSAGE"], taken["sha"]))
     if has_header(trigger, "X-Upstream-Head"):
         raise Done(0, "wake: %s is the human author's push (rule c)"
                    % env["FS_HOOK_MESSAGE"])

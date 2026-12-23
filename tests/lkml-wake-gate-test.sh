@@ -1734,5 +1734,51 @@ run dt_plain FS_HOOK_MESSAGE=m031; check "author wake: the same decision with an
 run dt_twin FS_HOOK_AGENT=secretary FS_HOOK_MESSAGE=m031; e1="$ERR"; rc1=$RC
 run dt_plain FS_HOOK_AGENT=secretary FS_HOOK_MESSAGE=m031; check "secretary wake: the same decision" "$rc1 $e1" "$RC $ERR"
 
+printf '\n== rule c0: a push that takes a converged RESPIN ==\n'
+# v2 is the author's re-roll B; every seat positive on it and the
+# secretary CONVERGED RESPIN v2. The human then pushes (m030): B itself,
+# which panel-state reads as respin-taken with target.sha B, or another
+# sha. The carry twin pushes C with mode carry onto a settled v1.
+cat >> "$work/fx.py" <<'FX'
+
+def respin_thread(head):
+    e = [root(), cover(2, B, 2, "Re-roll after review."),
+         reviewed(10, "@core", sha=B, ver=2), reviewed(11, "@tests", sha=B, ver=2),
+         reviewed(12, "@docs", sha=B, ver=2),
+         trailer(20, status="CONVERGED", verdict="RESPIN", sha=B, ver=2)]
+    up = upstream(30, head)
+    up["body"] += "\nBase: " + "f" * 40
+    return export(e + [up])
+FX
+gen c0_taken <<'PY'
+write(D, respin_thread(B), status(sha=B, ver=2))
+PY
+gen c0_other <<'PY'
+write(D, respin_thread(C), status(sha=B, ver=2))
+PY
+gen c0_carry <<'PY'
+up = upstream(30, C, mode="carry", to=["@operator"])
+write(D, export([root(), reviewed(2, "@core"), reviewed(3, "@tests"),
+                 reviewed(4, "@docs"), up]), status())
+PY
+c0_source() {
+    python3 "$repo_dir/scripts/lkml-panel-state.py" \
+        --export-file "$work/case-$1/export.json" \
+        --status-file "$work/case-$1/status.json" \
+        | jq -r '"\(.target.source) \(.target.sha[:8])"'
+}
+check "c0 fixture: panel-state reads the push of B as respin-taken at B" \
+    "respin-taken bbbbbbbb" "$(c0_source c0_taken)"
+check "c0 fixture: the carry twin reads as carry at C" \
+    "carry cccccccc" "$(c0_source c0_carry)"
+run c0_taken FS_HOOK_MESSAGE=m030
+expect "the push of the respin-taken target skips the author" 3 "c0" "skip @pr-author"
+run c0_other FS_HOOK_MESSAGE=m030
+expect "a push of another sha on a converged RESPIN wakes the author" 0 "c"
+run c0_carry FS_HOOK_MESSAGE=m030
+expect "a carry push whose head is target.sha still wakes the author" 0 "c"
+run c0_taken FS_HOOK_AGENT=secretary FS_HOOK_MESSAGE=m030
+expect "the secretary on the taking push: unchanged" 3 "n"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [[ "$fail" -eq 0 ]]
