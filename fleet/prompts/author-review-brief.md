@@ -14,10 +14,14 @@ changelog says was accepted or adapted:
 
 1. Restate the failure the reviewer named in one line: the input or
    state, and the wrong result.
-2. Show from the code at HEAD that it can no longer happen. A change
-   where the reviewer pointed is not that. Ask the reviewer's question
-   of the whole class: the other callers, the other inputs, the next
-   call on the same path.
+2. Show from the code at HEAD that it can no longer happen. A point is
+   closed when its failure is ruled out, not when the change the
+   reviewer asked for is there, and a change where the reviewer
+   pointed is not that. Ask the reviewer's question of the whole class:
+   the other writers and callers, the other inputs, the next call on
+   the same path. The test the fix was written against proves that one
+   case. A fix that covers only the cited case leaves the point open:
+   that is a finding.
 3. For a point the changelog refuses, check that the reason answers
    that failure and not a nearby question.
 
