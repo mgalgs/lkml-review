@@ -32,6 +32,11 @@ Then look for the mistakes a fix written in one pass makes:
   for the rest.
 - **A regression in the fix.** Read what else calls or reads whatever
   the fix changed, and what assumed the old behaviour.
+- **An error swallowed.** Flag any change that catches and drops an
+  error or a timeout: a bare `except:`, an `except Exception` around
+  code that can raise a job runner's timeout, or a hook run in a mode
+  that suppresses exceptions (Django's `on_commit(..., robust=True)`).
+  The failure must still reach whatever the old code let it reach.
 - **Words that contradict the code.** A comment, a commit message or a
   changelog entry that says something the code at HEAD does not do.
 
