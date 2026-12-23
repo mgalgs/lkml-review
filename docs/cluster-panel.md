@@ -364,18 +364,26 @@ How the gate reads a carry:
   and the secretary's trailer carry forward. A carried `RESPIN` contradicts a
   target that is its own frozen head, so it blocks `CONVERGED` like any other
   such verdict, with one exception, below.
-- **A taken `RESPIN`.** When the posted version converged `RESPIN` (every
-  gating seat settled on it, the secretary's trailer `CONVERGED` / `RESPIN`)
-  and the human then pushes that version's review target unchanged (the
+- **A taken `RESPIN`.** When the posted version had converged `RESPIN`
+  before the push (judged on the messages before it: every gating seat
+  settled on it, no gating `Overrule` error, the secretary's trailer
+  `CONVERGED` / `RESPIN` and not contradicting that version's own frozen
+  head) and the human then pushes that version's review target unchanged (the
   pushed head's sha equals the target's sha, followed only by `carry`
   pushes), the gate reads it as a carry version whatever the pushes' modes,
   unless any push since the posted version is an `escalate`. `target.source`
   is `respin-taken`. The carried `RESPIN` does not contradict here: the
-  frozen head is the content the panel approved, so the panel is `CONVERGED`
-  `SIGNED-OFF` on it with no new version and no fresh review
-  (`secretary.verdict` still says `RESPIN`). CI and, on an
-  ensemble-required root, the ensemble pass gate the new head as usual. A
-  later `carry` push chains from it like any carry version.
+  frozen head is the content the panel approved, so the gate reports the
+  panel `CONVERGED` `SIGNED-OFF` on it without a new version or a fresh
+  review (`secretary.verdict` still says `RESPIN`). A later objection on
+  it blocks as on any carry version. CI and, on an ensemble-required root,
+  the ensemble pass gate the new head as usual. A later `carry` push
+  chains from it like any carry version.
+  The wake path does not consult this reading: the wake gate wakes the
+  author seat on any push, and the author persona integrates a push that
+  is not a `carry` by posting a new version. Unless the CI side marks such
+  a push `carry`, the author is woken and may post a version anyway; the
+  gate's reading only holds while nobody does.
 - **A posted version that answers a push.** The author's first post after a
   push, whose `Frozen-Head` is that push's head, carries every seat the pushes
   since the previous version do not withhold: `recheck` withholds the seats it

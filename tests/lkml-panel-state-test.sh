@@ -4840,6 +4840,67 @@ check "(rt8) an ordinary carry with a carried RESPIN still contradicts" \
     "STALLED null carry v3 11111111 11111111 upstream true" "$(rt_sum)"
 reason_has "(rt8) named" "secretary verdict RESPIN contradicts target v3 (11111111)"
 
+gen rt9 <<'PY'
+# A human integration v2 whose target IS its frozen head H: the trailer's
+# RESPIN contradicts there, so v2 never converged RESPIN. Pushes to
+# another head and back to H must not turn it into a sign-off.
+e = [frozen_root(), upstream(2, H),
+     cover(3, H, 2, "Human integration.\n\nFrozen-Head: " + H)]
+e += panel_positive(sha=H, ver=2, start=10)
+e.append(sec(20, "CONVERGED", 2, "RESPIN", H, 2))
+e += [upstream(30, T4), upstream(31, H)]
+write(D, export(e), status(sha=H, ver=2))
+PY
+run_case rt9
+check "(rt9) a RESPIN contradicting its own frozen head is not taken" \
+    "STALLED null postmaster v2 11111111 11111111 upstream true" "$(rt_sum)"
+
+gen rt10 <<'PY'
+# The exact push (seq 15) precedes the trailer (seq 20): v2 had not
+# converged RESPIN when the human pushed, so the push is an ordinary one.
+write(D, export(sorted(rt_thread(pushes=((15, None),)), key=lambda m: m["seq"])),
+      status(sha=T2, ver=2))
+PY
+run_case rt10
+check "(rt10) a trailer after the exact push does not qualify it" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+
+gen rt10b <<'PY'
+# @docs blocks on v2 when the human pushes T2 (seq 30), then turns
+# positive (seq 35): approval did not hold at the push.
+e = rt_thread(docs="Changes-requested: the doc is wrong.")
+e.append(msg(35, "@docs", "Reviewed-by: @docs <docs@example.com>", sha=T2, ver=2))
+write(D, export(e), status(sha=T2, ver=2))
+PY
+run_case rt10b
+check "(rt10b) a withdrawal after the exact push does not qualify it" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+
+gen rt10c <<'PY'
+# rt1, then @docs objects on T2 after the push: the rule applied, and the
+# later objection blocks the sign-off on the carry version.
+e = rt_thread()
+e.append(msg(35, "@docs", "Changes-requested: found a bug.", sha=T2, ver=2))
+write(D, export(e), status(sha=T2, ver=2))
+PY
+run_case rt10c
+check "(rt10c) a later objection blocks: not CONVERGED" "false" \
+    "$(jr '.status == "CONVERGED"')"
+check "(rt10c) @docs blocking" "blocking" "$(seat @docs state)"
+
+gen rt11 <<'PY'
+# @core's Overrule names no message on the thread: a gating ruling error
+# on v2 stalls it, so the exact push does not sign it off.
+e = rt_thread()
+e[2] = msg(10, "@core", "Overrule: m999\n\nReviewed-by: @core <core@example.com>",
+           sha=T2, ver=2)
+write(D, export(e), status(sha=T2, ver=2))
+PY
+run_case rt11
+check "(rt11) a ruling error on v2: unchanged, no overlay" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+reason_has "(rt11) the ruling error is named" "no message m999 on the thread"
+
 printf '\n== invariants over every case above ==\n'
 inv_pf=false; inv_bad=""; inv_n=0; sub_bad=""; sub_n=0; adv_bad=""; adv_n=0; inv_conv=0; diff_bad=""; diff_n=0
 # Opt-in differential check: LKML_PANEL_STATE_BASELINE names the script as

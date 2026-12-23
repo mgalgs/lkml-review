@@ -170,12 +170,14 @@ never rewrites anything. Two shapes:
     fresh one can exist), carry from the posted version. A carried RESPIN
     therefore contradicts a carry version (target == frozen head) and
     blocks CONVERGED, like any other RESPIN on a frozen head.
-  * A taken RESPIN. When the current posted version converged RESPIN
-    (every gating seat of the panel settled on it with nothing
-    outstanding, and the secretary's trailer on it CONVERGED / RESPIN),
-    no push since it is an escalate, and the newest push whose stamped
-    head IS that version's target sha is followed only by carry pushes,
-    the human took the approved content unchanged. Whatever those pushes'
+  * A taken RESPIN. When no push since the current posted version is an
+    escalate, the newest push whose stamped head IS that version's target
+    sha is followed only by carry pushes, and the version had converged
+    RESPIN before that push (judged on the messages before it alone: every
+    gating seat of the panel settled on it with nothing outstanding, no
+    gating Overrule error since it was posted, and the secretary's trailer
+    on it CONVERGED / RESPIN without contradicting the version's own
+    frozen head), the human took the approved content unchanged. Whatever those pushes'
     modes, it is a carry version as above, with target.source
     "respin-taken": target and frozen head are the newest push's head,
     seats' verdicts and the secretary's trailer carry (a verdict on the
@@ -183,6 +185,8 @@ never rewrites anything. Two shapes:
     RESPIN reads as SIGNED-OFF and does not contradict, because the
     frozen head is the content the panel approved. The output's
     "verdict" is SIGNED-OFF; secretary.verdict stays the RESPIN it said.
+    Messages after the push are judged on the carry version as usual: a
+    later objection blocks the sign-off.
     CI and the ensemble pass gate the new head as usual. A later carry
     push chains from it the same way. In every other case a carried
     RESPIN contradicts as before.
@@ -2182,31 +2186,45 @@ def carry_chain(seat, msgs, roster, pushes, versions, cur, synthetic):
 
 
 def respin_taken_candidate(pushes, versions, cur):
-    """Could the pushes since posted version `cur` be the human taking its
-    review target unchanged? True when none is an escalate, some push's
-    stamped head IS the posted target's sha, and every push after the
-    newest such one is a carry (a pure rebase of the taken content).
-    Whether the version converged RESPIN is converged_respin's to say."""
+    """-> the push that took posted version `cur`'s review target
+    unchanged, or None. Some push since `cur` is that push when none since
+    is an escalate, its stamped head IS the posted target's sha, and every
+    push after it (it is the newest such one) is a carry (a pure rebase of
+    the taken content). Whether the version had converged RESPIN by then
+    is converged_respin's to say."""
     q = [p for p in pushes if p["seq"] > versions[cur]["seq"]]
     if not q or any(p["mode"] == "escalate" for p in q):
-        return False
+        return None
     sha = versions[cur]["sha"]
     k = next((i for i in range(len(q) - 1, -1, -1) if q[i]["sha"] == sha),
              None)
-    return k is not None and all(p["mode"] == "carry" for p in q[k + 1:])
+    if k is None or any(p["mode"] != "carry" for p in q[k + 1:]):
+        return None
+    return q[k]
 
 
 def converged_respin(msgs, roster, panel, pushes, versions, cur, posted,
-                     suite_seats, answered, advisory, done_states):
-    """Did posted version `cur` converge RESPIN: the secretary's newest
-    trailer on it CONVERGED / RESPIN, and every gating seat of `panel`
-    settled on it (judged as if no push had followed) with nothing
-    outstanding?"""
+                     frozen_head, suite_seats, answered, advisory,
+                     done_states, before):
+    """Had posted version `cur` converged RESPIN before seq `before` (the
+    taking push): judged on the messages before it alone, the secretary's
+    newest trailer on it CONVERGED / RESPIN, that RESPIN not contradicting
+    the version's own frozen head `frozen_head`, no gating ruling error
+    since the version was posted, and every gating seat of `panel` settled
+    on it (as if no push had followed) with nothing outstanding? Messages
+    after the push are the carry version's to judge: a later objection
+    blocks there, and a later trailer or withdrawal cannot qualify it."""
+    msgs = [m for m in msgs if m["seq"] < before]
     sec, _ = judge_secretary(msgs, roster, posted)
     if not (sec and sec["on_target"] and sec["status"] == "CONVERGED"
             and sec["verdict"] == "RESPIN"):
         return False
-    rulings, _ = parse_overrules(msgs, panel, versions[cur]["seq"], advisory)
+    if verdict_contradiction("RESPIN", posted, frozen_head):
+        return False
+    rulings, errors = parse_overrules(msgs, panel, versions[cur]["seq"],
+                                      advisory)
+    if any(seat not in advisory for seat, _ in errors):
+        return False
     gating = [a for a in panel if a not in advisory]
     for seat in gating:
         chain, rechecked = carry_chain(seat, msgs, roster, pushes, versions,
@@ -2937,11 +2955,11 @@ def build_state(export, status, now):
     # Under `ci` the suite's truth is CI's result, not a seat's claim: no
     # seat owes a Suite-Run line, and none is read.
     suite_seats = () if source == "ci" else roster["suite_seats"]
-    taken = (cur is not None and not child
-             and respin_taken_candidate(pushes, versions, cur)
-             and converged_respin(msgs, roster, panel, pushes, versions, cur,
-                                  target, suite_seats, answered, advisory,
-                                  done_states))
+    took = (respin_taken_candidate(pushes, versions, cur)
+            if cur is not None and not child else None)
+    taken = took is not None and converged_respin(
+        msgs, roster, panel, pushes, versions, cur, target, frozen_head,
+        suite_seats, answered, advisory, done_states, took["seq"])
     if cur is not None:
         target, frozen_head, carry_from = carry_overlay(
             msgs, pushes, versions, cur, target, frozen_head, taken)
