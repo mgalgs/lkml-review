@@ -1214,6 +1214,11 @@ handover and the gate behaves as it does without this feature. Nothing is
 written for a skip, a defer, an error, or a wake of any other seat, and a
 file already at the path is never touched when there is nothing to write.
 
+With `FS_HOOK_ADVISORY=1` the gate makes no decision and runs no capacity
+probe: it writes the author seat's handovers as an author wake would, and
+exits 0. The spawner uses this on a wake that skips the gate, so that wake
+still gets its finalize floor.
+
 | Variable | The file holds | Not written when |
 |---|---|---|
 | `FS_HOOK_PIPELINE_SIZE_FILE` | the wake's fix size (`xs`, `s`, `m` or `l`) | no gating seat blocks |

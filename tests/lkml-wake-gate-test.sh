@@ -1718,6 +1718,39 @@ PY
 ho int_sec FS_HOOK_AGENT=secretary FS_HOOK_MESSAGE=m050; expect_ho "the secretary is woken on an integration thread" 0 j 0
 no_file "no checkout" "$(out int_sec checkout)"; no_file "no floor" "$(out int_sec floor)"; no_file "no size" "$(out int_sec size)"
 
+printf '\n== advisory runs ==\n'
+advisory_line="lkml-wake-gate: advisory run: no decision was made"
+ho defer FS_HOOK_ADVISORY=1
+expect "advisory: the normally deferred author" 0 "" "$advisory_line"
+file_is "advisory: writes the size" "$(out defer size)" s
+file_is "advisory: writes the floor" "$(out defer floor)" "$FFF"
+no_file "advisory: no checkout without an integration" "$(out defer checkout)"
+
+ho int_all FS_HOOK_ADVISORY=1
+expect "advisory: the integration author" 0 "" "$advisory_line"
+file_is "advisory: writes the pushed head" "$(out int_all checkout)" "$H"
+no_file "advisory: integration has no floor" "$(out int_all floor)"
+no_file "advisory: integration has no size" "$(out int_all size)"
+
+ho int_sec FS_HOOK_ADVISORY=1 FS_HOOK_AGENT=secretary FS_HOOK_MESSAGE=m050
+expect "advisory: the secretary" 0 "" "$advisory_line"
+check "advisory: the secretary gets no handovers" "" "$(find "$work/case-int_sec/out" -mindepth 1)"
+
+prom '{"waiting": "0", "preempt": "0", "fail": "hang", "on": "all"}'
+run childall FS_HOOK_ADVISORY=1 FS_HOOK_AGENT=secretary FS_HOOK_MESSAGE=m004
+expect "advisory: a child with a hung capacity endpoint" 0 "" "$advisory_line"
+check "advisory: no capacity request reached the server" "" "$(promql)"
+
+run childall FS_HOOK_ADVISORY=yes FS_HOOK_AGENT=secretary FS_HOOK_MESSAGE=m004
+expect "invalid advisory mode errors even on a child" 2 "" "FS_HOOK_ADVISORY" "yes"
+run defer FS_HOOK_ADVISORY=
+expect "empty advisory mode still decides" 1 h
+
+GATE="$work/stub-exit1/lkml-wake-gate.py" run childall FS_HOOK_ADVISORY=1 FS_HOOK_MESSAGE=m004
+expect "advisory: a child panel-state failure still defers" 1 "" "child: defer: gate error:" "exited 1"
+run defer FS_HOOK_ADVISORY=1 "FS_HOOK_EXPORT_FILE=$work/no-such.json"
+expect "advisory: an unreadable export still errors" 2 "" "lkml-wake-gate: error:"
+
 printf '\n== a mismatched Described-Tip changes no decision ==\n'
 gen dt_twin <<'PY'
 e = itd([cover(30, B, 2, "Frozen-Head: " + "f" * 40 + "\nDescribed-Tip: " + C + "\n"),

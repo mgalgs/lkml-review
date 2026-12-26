@@ -36,6 +36,8 @@ copy of lkml-panel-state.py. The environment it gets:
     FS_HOOK_EXPORT_FILE   = `fork-sandbox mail export <thread> --json`
     FS_HOOK_STATUS_FILE   = `fork-sandbox postmaster status --thread
                             <thread> --json`
+    FS_HOOK_ADVISORY      1 to collect author handovers without deciding
+                          a wake; unset or empty for a normal run
 
 Exit codes: 0 wakes the seat. 1 defers: no spawn, no budget spent, and
 the seat's next wake sees the whole thread; a thread that goes quiet
@@ -152,6 +154,12 @@ seat (the secretary). A value that cannot be worked out, or a file that
 cannot be written, is said on stderr in one extra "lkml-wake-gate:
 handover: ..." line after the decision line, and changes nothing else:
 the exit code is the one the gate returns without the variable.
+
+Advisory runs. With FS_HOOK_ADVISORY=1, the gate reads the same inputs
+and uses the same author handovers, with no wake rules or capacity probe.
+It reports the advisory run before any handover notes and exits 0 on
+success. Input and panel-state errors keep their usual handling. Any
+other nonempty value for FS_HOOK_ADVISORY exits 2.
 
 Rules, in order; the first match decides, and every path prints exactly
 one "lkml-wake-gate: ..." line on stderr naming the decision and rule
@@ -637,10 +645,14 @@ def addressed(msg, who):
     return who in ["@" + bare(n) for n in names if isinstance(n, str)]
 
 
-def decide(env):
+def run_gate(env):
+    advisory = env.get("FS_HOOK_ADVISORY", "")
+    if advisory not in ("", "1"):
+        raise fail("FS_HOOK_ADVISORY must be empty or 1, got %r" % advisory)
+
     child = is_child(env.get("FS_HOOK_EXPORT_FILE"))
     try:
-        decide_thread(env, child)
+        run_thread(env, child, advisory == "1")
     except Done as d:
         # The postmaster wakes a seat whose gate fails, and a child's seat
         # must not wake past the capacity check: defer instead.
@@ -650,7 +662,7 @@ def decide(env):
         raise
 
 
-def decide_thread(env, child):
+def run_thread(env, child, advisory):
     for key in REQUIRED:
         if not env.get(key):
             raise fail("%s is missing or empty" % key)
@@ -661,6 +673,11 @@ def decide_thread(env, child):
     state = panel_state(env["FS_HOOK_EXPORT_FILE"], env["FS_HOOK_STATUS_FILE"])
     messages = read_messages(env["FS_HOOK_EXPORT_FILE"])
     trigger = find_trigger(messages, env["FS_HOOK_MESSAGE"])
+    if advisory:
+        done = Done(0, "advisory run: no decision was made")
+        done.state, done.agent = state, agent
+        raise done
+
     try:
         judge(env, state, messages, trigger, agent, child)
     except Done as d:
@@ -938,11 +955,10 @@ def write_handover(var, name, value):
 
 
 def handover(done):
-    """After the decision is final: when it is a wake of the author seat,
-    hand the spawner what panel-state knows about the wake, each value in
-    its own file named by its own optional variable (see the docstring,
-    "Handovers"). Returns the stderr lines for what could not be handed
-    over. Never raises and never changes the decision."""
+    """On a successful author wake or advisory run, hand the spawner what
+    panel-state knows about the wake, each value in a file named by its
+    own optional variable (see the docstring, "Handovers"). Returns stderr
+    lines for what could not be handed over and preserves the exit code."""
     if done.code != 0 or done.state is None:
         return []
     out = []
@@ -995,13 +1011,13 @@ def main(argv):
               file=sys.stderr)
         return 2
     try:
-        decide(os.environ)
+        run_gate(os.environ)
     except Done as d:
         print("lkml-wake-gate: " + d.text, file=sys.stderr)
         for line in handover(d):
             print(line, file=sys.stderr)
         return d.code
-    return 2  # unreachable: decide() always raises Done
+    return 2  # unreachable: run_gate() always raises Done
 
 
 if __name__ == "__main__":
