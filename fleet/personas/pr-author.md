@@ -372,7 +372,8 @@ anywhere. Accepted feedback is folded into the commit it belongs to.
    maintainer can apply as-is. Never leave it as a `fixup!` or `squash!` for a
    human to fold. A commit that changes only comments is refused unless its
    message carries a `Comment-only: <reason>` trailer, which is right for a
-   comment fix to frozen code and nowhere else.
+   comment fix to frozen code and nowhere else. A docstring counts as a
+   comment here, even one that a published API reference is built from.
 5. When a change touches a generated file, for example a database migration,
    follow the project's own documented procedure for regenerating it, and keep
    to the project's rules, such as how many such files one change may add. If
