@@ -2207,7 +2207,9 @@ def converged_respin(msgs, roster, panel, pushes, versions, cur, posted,
                      frozen_head, suite_seats, answered, advisory,
                      done_states, before):
     """Had posted version `cur` converged RESPIN before seq `before` (the
-    taking push): judged on the messages before it alone, the secretary's
+    taking push): judged on the messages before it alone (`msgs` and
+    `answered` come from build_state's as_of_push, so a question settled
+    or timed out only after the push still holds its seat), the secretary's
     newest trailer on it CONVERGED / RESPIN, that RESPIN not contradicting
     the version's own frozen head `frozen_head`, no gating ruling error
     since the version was posted, and every gating seat of `panel` settled
@@ -2922,6 +2924,22 @@ def build_state(export, status, now):
     timeout, timeout_reasons = parse_question_timeout(root)
     reasons += timeout_reasons
     askers = panel + ([roster["author"]] if roster["author"] else [])
+    # The two question passes below drop tags IN PLACE, judged on the whole
+    # thread at `now`; converged_respin must see the thread as it stood at
+    # the taking push, so it starts again from these tags (as_of_push).
+    tags_before = {m["seq"]: list(m["tags"]) for m in msgs}
+
+    def as_of_push(seq):
+        """-> (messages before seq, {question id: answer id}), every
+        question judged on those messages alone, its timeout at seq's
+        date."""
+        pre = [dict(m, tags=list(tags_before[m["seq"]]))
+               for m in msgs if m["seq"] < seq]
+        at = parse_when(next(m["date"] for m in msgs if m["seq"] == seq))
+        qs, _ = operator_questions(pre, askers, timeout, at or now)
+        settle_answered_questions(qs, pre, status["runs"], roster["author"])
+        return pre, {q["message_id"]: q["answered_by"] for q in qs
+                     if q["answered_by"] is not None}
     questions, question_reasons = operator_questions(msgs, askers, timeout, now)
     settle_answered_questions(questions, msgs, status["runs"], roster["author"])
     answered = {q["message_id"]: q["answered_by"] for q in questions
@@ -2957,9 +2975,12 @@ def build_state(export, status, now):
     suite_seats = () if source == "ci" else roster["suite_seats"]
     took = (respin_taken_candidate(pushes, versions, cur)
             if cur is not None and not child else None)
-    taken = took is not None and converged_respin(
-        msgs, roster, panel, pushes, versions, cur, target, frozen_head,
-        suite_seats, answered, advisory, done_states, took["seq"])
+    taken = False
+    if took is not None:
+        pre, pre_answered = as_of_push(took["seq"])
+        taken = converged_respin(
+            pre, roster, panel, pushes, versions, cur, target, frozen_head,
+            suite_seats, pre_answered, advisory, done_states, took["seq"])
     if cur is not None:
         target, frozen_head, carry_from = carry_overlay(
             msgs, pushes, versions, cur, target, frozen_head, taken)

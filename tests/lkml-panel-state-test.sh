@@ -4901,6 +4901,66 @@ check "(rt11) a ruling error on v2: unchanged, no overlay" \
     "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
 reason_has "(rt11) the ruling error is named" "no message m999 on the thread"
 
+cat >> "$work/fx.py" <<'FX'
+
+def rt_question(ask=25, answer=None, hours=None):
+    # rt_thread with @docs asking @operator something on T2 at `ask`, a
+    # Reviewed-by beside it, answered by @operator at `answer` (None: never).
+    e = rt_thread()
+    if hours:
+        e[0]["headers"].append(["X-Lkml-Question-Timeout", hours])
+    e.append(question(ask, "@docs", "Question: is the cap per day?\n\n"
+                      "Reviewed-by: @docs <docs@example.com>", sha=T2, ver=2,
+                      to=("@operator",)))
+    if answer is not None:
+        r = msg(answer, "@operator", "Per day.", to=["@docs"])
+        r["in_reply_to"] = "m%03d" % ask
+        e.append(r)
+    return sorted(e, key=lambda m: m["seq"])
+FX
+
+gen rt12 <<'PY'
+# @docs asks before the push (seq 25); @operator answers after it (seq 35)
+# and @docs' wake on the answer ends silent. Settled on the whole thread,
+# but at the push @docs held an open Question: not taken.
+write(D, export(rt_question(answer=35)),
+      status(sha=T2, ver=2, runs=[wake("r2", "docs", "m035", sha=T2, ver=2)]))
+PY
+run_case rt12
+check "(rt12) a question answered only after the push: not taken" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+check "(rt12) the full-thread reading still settles it" "positive r2" \
+    "$(seat @docs state) $(jr '.questions[0].settled_by')"
+
+gen rt12b <<'PY'
+# The twin: answered (seq 26) and settled before the push: taken.
+write(D, export(rt_question(answer=26)),
+      status(sha=T2, ver=2, runs=[wake("r2", "docs", "m026", sha=T2, ver=2)]))
+PY
+run_case rt12b
+check "(rt12b) a question settled before the push: taken" \
+    "CONVERGED SIGNED-OFF respin-taken v3 22222222 22222222 upstream true" "$(rt_sum)"
+
+gen rt12c <<'PY'
+# @docs' question (10:25) times out at 12:25; the push came at 10:30, when
+# it had not, so the seat held it at the push: not taken.
+write(D, export(rt_question(hours="2h")), status(sha=T2, ver=2))
+PY
+run_case rt12c --now 2026-03-02T13:00:00Z
+check "(rt12c) a timeout that lapses only after the push: not taken" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+
+gen rt12d <<'PY'
+# The twin: the push (seq 30) at 12:30, past the 2h timeout of a question
+# asked at 10:25 (seq 25), so the question had lapsed at the push.
+e = rt_question(hours="2h")
+e[-1]["date"] = "Mon, 02 Mar 2026 12:30:00 +0000"
+write(D, export(e), status(sha=T2, ver=2))
+PY
+run_case rt12d --now 2026-03-02T13:00:00Z
+check "(rt12d) a timeout that lapsed before the push: taken" \
+    "CONVERGED SIGNED-OFF respin-taken v3 22222222 22222222 upstream true" "$(rt_sum)"
+
 printf '\n== invariants over every case above ==\n'
 inv_pf=false; inv_bad=""; inv_n=0; sub_bad=""; sub_n=0; adv_bad=""; adv_n=0; inv_conv=0; diff_bad=""; diff_n=0
 # Opt-in differential check: LKML_PANEL_STATE_BASELINE names the script as
