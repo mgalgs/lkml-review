@@ -2932,12 +2932,20 @@ def build_state(export, status, now):
     def as_of_push(seq):
         """-> (messages before seq, {question id: answer id}), every
         question judged on those messages alone, its timeout at seq's
-        date."""
+        date. Only a run harvested at or before that date can settle a
+        question: one that ended silent after the push, or is still in
+        flight (no readable harvested_at), had shown nothing at the push.
+        A push whose Date cannot be read admits no run at all."""
         pre = [dict(m, tags=list(tags_before[m["seq"]]))
                for m in msgs if m["seq"] < seq]
         at = parse_when(next(m["date"] for m in msgs if m["seq"] == seq))
         qs, _ = operator_questions(pre, askers, timeout, at or now)
-        settle_answered_questions(qs, pre, status["runs"], roster["author"])
+        def harvested_by_push(r):
+            when = (parse_when(r.get("harvested_at"))
+                    if isinstance(r, dict) else None)
+            return at is not None and when is not None and when <= at
+        done = [r for r in status["runs"] if harvested_by_push(r)]
+        settle_answered_questions(qs, pre, done, roster["author"])
         return pre, {q["message_id"]: q["answered_by"] for q in qs
                      if q["answered_by"] is not None}
     questions, question_reasons = operator_questions(msgs, askers, timeout, now)

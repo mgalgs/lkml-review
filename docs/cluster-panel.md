@@ -367,7 +367,8 @@ How the gate reads a carry:
 - **A taken `RESPIN`.** When the posted version had converged `RESPIN`
   before the push (judged on the messages before it: every gating seat
   settled on it, with a `Question` settled only by an answer, a silent wake
-  or a timeout that came before the push, no gating `Overrule` error, the
+  or a timeout that came before the push, a silent wake counting only when
+  its run was harvested by the push's date, no gating `Overrule` error, the
   secretary's trailer
   `CONVERGED` / `RESPIN` and not contradicting that version's own frozen
   head) and the human then pushes that version's review target unchanged (the

@@ -4961,6 +4961,42 @@ run_case rt12d --now 2026-03-02T13:00:00Z
 check "(rt12d) a timeout that lapsed before the push: taken" \
     "CONVERGED SIGNED-OFF respin-taken v3 22222222 22222222 upstream true" "$(rt_sum)"
 
+gen rt12e <<'PY'
+# rt12b with @docs' silent wake on the answer harvested at 10:29, a minute
+# before the push (seq 30, 10:30): it had ended silent by then, so the
+# question was settled at the push: taken.
+r = wake("r2", "docs", "m026", sha=T2, ver=2)
+r["harvested_at"] = "2026-03-02T10:29:00Z"
+write(D, export(rt_question(answer=26)), status(sha=T2, ver=2, runs=[r]))
+PY
+run_case rt12e
+check "(rt12e) a silent run harvested before the push settles: taken" \
+    "CONVERGED SIGNED-OFF respin-taken v3 22222222 22222222 upstream true" "$(rt_sum)"
+
+gen rt12f <<'PY'
+# The twin: the same run harvested at 10:31, a minute after the push. It
+# was woken with the answer before the push, but at the push it had not
+# ended silent, so @docs still held its question: not taken.
+r = wake("r2", "docs", "m026", sha=T2, ver=2)
+r["harvested_at"] = "2026-03-02T10:31:00Z"
+write(D, export(rt_question(answer=26)), status(sha=T2, ver=2, runs=[r]))
+PY
+run_case rt12f
+check "(rt12f) a silent run harvested after the push: not taken" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+check "(rt12f) the full-thread reading still settles it" "positive r2" \
+    "$(seat @docs state) $(jr '.questions[0].settled_by')"
+
+gen rt12g <<'PY'
+# The same run with no harvested_at: it shows nothing at the push.
+r = wake("r2", "docs", "m026", sha=T2, ver=2)
+r["harvested_at"] = None
+write(D, export(rt_question(answer=26)), status(sha=T2, ver=2, runs=[r]))
+PY
+run_case rt12g
+check "(rt12g) a silent run with no harvested_at: not taken" \
+    "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
+
 printf '\n== invariants over every case above ==\n'
 inv_pf=false; inv_bad=""; inv_n=0; sub_bad=""; sub_n=0; adv_bad=""; adv_n=0; inv_conv=0; diff_bad=""; diff_n=0
 # Opt-in differential check: LKML_PANEL_STATE_BASELINE names the script as
