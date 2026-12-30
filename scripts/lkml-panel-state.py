@@ -176,7 +176,8 @@ never rewrites anything. Two shapes:
     RESPIN before that push (judged on the messages before it alone: every
     gating seat of the panel settled on it with nothing outstanding, no
     question of the Author's on it open at the push (one not timed out and
-    not answered before it: the answer might drop a commit the push kept),
+    not answered before it: the answer might drop a commit the push kept;
+    a push whose Date cannot be read times out no question),
     no gating Overrule error since it was posted, and the secretary's trailer
     on it CONVERGED / RESPIN without contradicting the version's own
     frozen head), the human took the approved content unchanged. Whatever those pushes'
@@ -2945,11 +2946,15 @@ def build_state(export, status, now):
         date. Only a run harvested at or before that date can settle a
         question: one that ended silent after the push, or is still in
         flight (no readable harvested_at), had shown nothing at the push.
-        A push whose Date cannot be read admits no run at all."""
+        A push whose Date cannot be read admits no run at all and times
+        out no question: measured at `now` instead, the snapshot would age
+        on every read until a question open at the push lapsed."""
         pre = [dict(m, tags=list(tags_before[m["seq"]]))
                for m in msgs if m["seq"] < seq]
         at = parse_when(next(m["date"] for m in msgs if m["seq"] == seq))
-        qs, _ = operator_questions(pre, askers, timeout, at or now)
+        qs, _ = operator_questions(pre, askers,
+                                   timeout if at is not None else None,
+                                   at or now)
         def harvested_by_push(r):
             when = (parse_when(r.get("harvested_at"))
                     if isinstance(r, dict) else None)

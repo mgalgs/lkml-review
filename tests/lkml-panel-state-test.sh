@@ -5062,6 +5062,33 @@ check "(rt13e) an open author question at the push: not taken" \
     "null postmaster v2 22222222" \
     "$(jr '"\(.verdict) \(.target.source) v\(.target.version) \(.target.sha[:8])"')"
 
+gen rt13f <<'PY'
+# @pr-author's question (10:25) with a 1h timeout, never answered, and a
+# push (seq 30) whose Date cannot be read. Its timeout cannot be measured
+# at the push, so it is not measured at all: read at 12:00, well past
+# 11:25, the question was still open at the push: not taken.
+e = rt_author_question(hours="1h")
+next(m for m in e if m["seq"] == 30)["date"] = "not a date"
+write(D, export(e), status(sha=T2, ver=2))
+PY
+run_case rt13f --now 2026-03-02T12:00:00Z
+check "(rt13f) an unreadable push Date times out no author question: not taken" \
+    "null postmaster v2 22222222" \
+    "$(jr '"\(.verdict) \(.target.source) v\(.target.version) \(.target.sha[:8])"')"
+check "(rt13f) and the panel is not CONVERGED" "false" \
+    "$(jr '.status == "CONVERGED"')"
+
+gen rt13g <<'PY'
+# The control: the same thread with the push readable at 11:30, past the
+# question's 11:25 timeout, so it had lapsed at the push: taken.
+e = rt_author_question(hours="1h")
+next(m for m in e if m["seq"] == 30)["date"] = "Mon, 02 Mar 2026 11:30:00 +0000"
+write(D, export(e), status(sha=T2, ver=2))
+PY
+run_case rt13g --now 2026-03-02T12:00:00Z
+check "(rt13g) a readable push Date past the timeout: taken" \
+    "CONVERGED SIGNED-OFF respin-taken v3 22222222 22222222 upstream true" "$(rt_sum)"
+
 printf '\n== invariants over every case above ==\n'
 inv_pf=false; inv_bad=""; inv_n=0; sub_bad=""; sub_n=0; adv_bad=""; adv_n=0; inv_conv=0; diff_bad=""; diff_n=0
 # Opt-in differential check: LKML_PANEL_STATE_BASELINE names the script as
