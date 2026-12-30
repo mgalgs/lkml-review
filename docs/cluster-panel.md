@@ -368,7 +368,9 @@ How the gate reads a carry:
   before the push (judged on the messages before it: every gating seat
   settled on it, with a `Question` settled only by an answer, a silent wake
   or a timeout that came before the push, a silent wake counting only when
-  its run was harvested by the push's date, no gating `Overrule` error, the
+  its run was harvested by the push's date, no question of the author's on
+  it open at the push (not timed out and not answered before it: the answer
+  might drop a commit the push kept), no gating `Overrule` error, the
   secretary's trailer
   `CONVERGED` / `RESPIN` and not contradicting that version's own frozen
   head) and the human then pushes that version's review target unchanged (the

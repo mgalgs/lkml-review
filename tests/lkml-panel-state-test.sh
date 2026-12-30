@@ -4997,6 +4997,71 @@ run_case rt12g
 check "(rt12g) a silent run with no harvested_at: not taken" \
     "STALLED null postmaster v2 22222222 ffffffff root false" "$(rt_sum)"
 
+cat >> "$work/fx.py" <<'FX'
+
+def rt_author_question(ask=25, answer=None, hours=None):
+    # rt_thread with @pr-author asking @operator something on T2 at `ask`
+    # (should the cleanup commit stay?), answered by @operator at `answer`
+    # (None: never).
+    e = rt_thread()
+    if hours:
+        e[0]["headers"].append(["X-Lkml-Question-Timeout", hours])
+    e.append(question(ask, "@pr-author", "Question: keep the cleanup "
+                      "commit, or drop it?", sha=T2, ver=2, to=("@operator",)))
+    if answer is not None:
+        r = msg(answer, "@operator", "Drop it.", to=["@pr-author"])
+        r["in_reply_to"] = "m%03d" % ask
+        e.append(r)
+    return sorted(e, key=lambda m: m["seq"])
+FX
+
+gen rt13 <<'PY'
+# @pr-author asks before the push (seq 25) and @operator answers only after
+# it (seq 35). The answer might drop a commit the push keeps: not taken.
+write(D, export(rt_author_question(answer=35)), status(sha=T2, ver=2))
+PY
+run_case rt13
+check "(rt13) an author question answered only after the push: not taken" \
+    "null postmaster v2 22222222" \
+    "$(jr '"\(.verdict) \(.target.source) v\(.target.version) \(.target.sha[:8])"')"
+
+gen rt13b <<'PY'
+# The twin: answered (seq 26) before the push: taken.
+write(D, export(rt_author_question(answer=26)), status(sha=T2, ver=2))
+PY
+run_case rt13b
+check "(rt13b) an author question answered before the push: taken" \
+    "CONVERGED SIGNED-OFF respin-taken v3 22222222 22222222 upstream true" "$(rt_sum)"
+
+gen rt13c <<'PY'
+# @pr-author's question (10:25) times out at 12:25; the push (seq 30) at
+# 12:30, so it had lapsed at the push: taken.
+e = rt_author_question(hours="2h")
+next(m for m in e if m["seq"] == 30)["date"] = "Mon, 02 Mar 2026 12:30:00 +0000"
+write(D, export(e), status(sha=T2, ver=2))
+PY
+run_case rt13c --now 2026-03-02T13:00:00Z
+check "(rt13c) an author question timed out before the push: taken" \
+    "CONVERGED SIGNED-OFF respin-taken v3 22222222 22222222 upstream true" "$(rt_sum)"
+
+gen rt13d <<'PY'
+# The twin: the push at 10:30, before the 2h timeout lapsed: not taken.
+write(D, export(rt_author_question(hours="2h")), status(sha=T2, ver=2))
+PY
+run_case rt13d --now 2026-03-02T13:00:00Z
+check "(rt13d) an author question timing out only after the push: not taken" \
+    "null postmaster v2 22222222" \
+    "$(jr '"\(.verdict) \(.target.source) v\(.target.version) \(.target.sha[:8])"')"
+
+gen rt13e <<'PY'
+# An author question never answered and with no timeout: not taken.
+write(D, export(rt_author_question()), status(sha=T2, ver=2))
+PY
+run_case rt13e
+check "(rt13e) an open author question at the push: not taken" \
+    "null postmaster v2 22222222" \
+    "$(jr '"\(.verdict) \(.target.source) v\(.target.version) \(.target.sha[:8])"')"
+
 printf '\n== invariants over every case above ==\n'
 inv_pf=false; inv_bad=""; inv_n=0; sub_bad=""; sub_n=0; adv_bad=""; adv_n=0; inv_conv=0; diff_bad=""; diff_n=0
 # Opt-in differential check: LKML_PANEL_STATE_BASELINE names the script as

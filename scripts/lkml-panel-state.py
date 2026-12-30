@@ -175,7 +175,9 @@ never rewrites anything. Two shapes:
     sha is followed only by carry pushes, and the version had converged
     RESPIN before that push (judged on the messages before it alone: every
     gating seat of the panel settled on it with nothing outstanding, no
-    gating Overrule error since it was posted, and the secretary's trailer
+    question of the Author's on it open at the push (one not timed out and
+    not answered before it: the answer might drop a commit the push kept),
+    no gating Overrule error since it was posted, and the secretary's trailer
     on it CONVERGED / RESPIN without contradicting the version's own
     frozen head), the human took the approved content unchanged. Whatever those pushes'
     modes, it is a carry version as above, with target.source
@@ -2204,7 +2206,7 @@ def respin_taken_candidate(pushes, versions, cur):
 
 
 def converged_respin(msgs, roster, panel, pushes, versions, cur, posted,
-                     frozen_head, suite_seats, answered, advisory,
+                     frozen_head, suite_seats, answered, questions, advisory,
                      done_states, before):
     """Had posted version `cur` converged RESPIN before seq `before` (the
     taking push): judged on the messages before it alone (`msgs` and
@@ -2212,10 +2214,13 @@ def converged_respin(msgs, roster, panel, pushes, versions, cur, posted,
     or timed out only after the push still holds its seat), the secretary's
     newest trailer on it CONVERGED / RESPIN, that RESPIN not contradicting
     the version's own frozen head `frozen_head`, no gating ruling error
-    since the version was posted, and every gating seat of `panel` settled
-    on it (as if no push had followed) with nothing outstanding? Messages
-    after the push are the carry version's to judge: a later objection
-    blocks there, and a later trailer or withdrawal cannot qualify it."""
+    since the version was posted, every gating seat of `panel` settled
+    on it (as if no push had followed) with nothing outstanding, and no
+    question of the Author's on it open (`questions`, also as_of_push's:
+    not timed out and not answered by the push, so the answer cannot ask
+    for content the push kept)? Messages after the push are the carry
+    version's to judge: a later objection blocks there, and a later
+    trailer or withdrawal cannot qualify it."""
     msgs = [m for m in msgs if m["seq"] < before]
     sec, _ = judge_secretary(msgs, roster, posted)
     if not (sec and sec["on_target"] and sec["status"] == "CONVERGED"
@@ -2227,6 +2232,11 @@ def converged_respin(msgs, roster, panel, pushes, versions, cur, posted,
                                       advisory)
     if any(seat not in advisory for seat, _ in errors):
         return False
+    author = roster["author"]
+    if author is not None:
+        mark_open_questions(questions, [], msgs, author, posted)
+        if any(q["open"] for q in questions if q["seat"] == author):
+            return False
     gating = [a for a in panel if a not in advisory]
     for seat in gating:
         chain, rechecked = carry_chain(seat, msgs, roster, pushes, versions,
@@ -2930,8 +2940,8 @@ def build_state(export, status, now):
     tags_before = {m["seq"]: list(m["tags"]) for m in msgs}
 
     def as_of_push(seq):
-        """-> (messages before seq, {question id: answer id}), every
-        question judged on those messages alone, its timeout at seq's
+        """-> (messages before seq, {question id: answer id}, questions),
+        every question judged on those messages alone, its timeout at seq's
         date. Only a run harvested at or before that date can settle a
         question: one that ended silent after the push, or is still in
         flight (no readable harvested_at), had shown nothing at the push.
@@ -2947,7 +2957,7 @@ def build_state(export, status, now):
         done = [r for r in status["runs"] if harvested_by_push(r)]
         settle_answered_questions(qs, pre, done, roster["author"])
         return pre, {q["message_id"]: q["answered_by"] for q in qs
-                     if q["answered_by"] is not None}
+                     if q["answered_by"] is not None}, qs
     questions, question_reasons = operator_questions(msgs, askers, timeout, now)
     settle_answered_questions(questions, msgs, status["runs"], roster["author"])
     answered = {q["message_id"]: q["answered_by"] for q in questions
@@ -2985,10 +2995,11 @@ def build_state(export, status, now):
             if cur is not None and not child else None)
     taken = False
     if took is not None:
-        pre, pre_answered = as_of_push(took["seq"])
+        pre, pre_answered, pre_questions = as_of_push(took["seq"])
         taken = converged_respin(
             pre, roster, panel, pushes, versions, cur, target, frozen_head,
-            suite_seats, pre_answered, advisory, done_states, took["seq"])
+            suite_seats, pre_answered, pre_questions, advisory, done_states,
+            took["seq"])
     if cur is not None:
         target, frozen_head, carry_from = carry_overlay(
             msgs, pushes, versions, cur, target, frozen_head, taken)
