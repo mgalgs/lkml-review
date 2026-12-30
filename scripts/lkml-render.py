@@ -1169,8 +1169,8 @@ def fleet_carried(msgs, seated, author, covers):
     seated reviewer the version chain really carries into the current
     version. `covers` is every version's (cover seq, version), oldest
     first -- the real version boundaries, nested covers included. The
-    rules are the ones lkml-panel-state.py applies, so a display never
-    reads a carry the panel would refuse:
+    rules are the ones lkml-panel-state.py applies, with one exception,
+    so a display never reads a carry the panel would refuse:
     - every upstream-moved mail between two versions counts, and each
       must say carry, or recheck without listing the seat and naming at
       least one seated reviewer (a recheck that names none is malformed:
@@ -1187,7 +1187,12 @@ def fleet_carried(msgs, seated, author, covers):
     - a seat's verdict is its latest tagged message and must predate the
       push; `recheck` seats it lists, and seats with nothing to carry on
       that one version, owe a fresh verdict.
-    K is the version the carried verdict was given on."""
+    K is the version the carried verdict was given on.
+    The exception is a taken RESPIN: a push of a converged RESPIN's target
+    unchanged, which panel-state carries whatever the push's mode (an
+    escalate aside; see its "Carry"). Stamped `recheck` and answered by no
+    post, it carries every seat there; here it carries nothing yet, so the
+    display can show a seat owing a verdict the panel already counts."""
     pushes = fleet_pushes(msgs)
     if not pushes or not seated or not covers:
         return {}
