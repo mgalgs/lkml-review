@@ -1813,5 +1813,22 @@ expect "a carry push whose head is target.sha still wakes the author" 0 "c"
 run c0_taken FS_HOOK_AGENT=secretary FS_HOOK_MESSAGE=m030
 expect "the secretary on the taking push: unchanged" 3 "n"
 
+# The push of B while @pr-author's question to @operator on B is open (no
+# answer, no timeout): panel-state does not count it as a take, whatever
+# the secretary's CONVERGED RESPIN trailer says, so c0 does not apply and
+# rule c wakes the author. Were c0 to read the trailer, this push would
+# wake nobody and the panel would sit STALLED.
+gen c0_question <<'PY'
+e = respin_thread(B)
+e["messages"].insert(-1, msg(25, "@pr-author", "Question: keep the cleanup "
+                             "commit, or drop it?", sha=B, ver=2,
+                             to=["@operator"]))
+write(D, e, status(sha=B, ver=2))
+PY
+check "c0 fixture: an open author question at the push is not a take" \
+    "postmaster bbbbbbbb" "$(c0_source c0_question)"
+run c0_question FS_HOOK_MESSAGE=m030
+expect "a push over an open author question wakes the author" 0 "c"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [[ "$fail" -eq 0 ]]
